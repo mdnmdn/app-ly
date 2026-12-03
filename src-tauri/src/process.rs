@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,10 +20,10 @@ pub struct ProcessState {
 }
 
 pub struct RunningProcess {
-    pub stdin: Option<ChildStdin>,
+    /// Its own lock, so a blocking write never holds the process map.
+    pub stdin: Arc<Mutex<Option<ChildStdin>>>,
     pub child: Arc<Mutex<Child>>,
     pub deadline: Deadline,
-    pub pid: u32,
 }
 
 impl ProcessState {
@@ -208,7 +208,82 @@ fn build_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Each child leads its own process group, so a timeout, `kill` or
+    // `exit` reaches the programs it started too (`kill(-pgid)`). Windows
+    // has no process groups here: only the direct child is killed there,
+    // and its descendants may outlive it. The headless CLI opts out (see
+    // `share_caller_process_group`).
+    #[cfg(unix)]
+    if OWN_PROCESS_GROUP.load(Ordering::Relaxed) {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
     Ok(command)
+}
+
+// ── Process groups ──────────────────────────────────────────────────
+
+/// Whether new children lead their own process group (Unix). True for the
+/// GUI; the headless CLI turns it off.
+static OWN_PROCESS_GROUP: AtomicBool = AtomicBool::new(true);
+
+/// Start children in the caller's process group instead of their own. For
+/// the headless CLI: a terminal's Ctrl+C (SIGINT to the foreground group)
+/// then reaches the child as well, instead of leaving it orphaned when
+/// app-ly exits. Timeouts and `kill` then reach only the direct child.
+pub fn share_caller_process_group() {
+    OWN_PROCESS_GROUP.store(false, Ordering::Relaxed);
+}
+
+// ── Live children ───────────────────────────────────────────────────
+
+/// Every child started by `run` or `spawn` that has not been reaped yet,
+/// keyed by pid, so `kill_all` can end them when the app exits.
+static LIVE: Mutex<Vec<(u32, Arc<Mutex<Child>>)>> = Mutex::new(Vec::new());
+
+fn track(child: &Arc<Mutex<Child>>) -> u32 {
+    let pid = child.lock().unwrap().id();
+    LIVE.lock().unwrap().push((pid, child.clone()));
+    pid
+}
+
+fn untrack(pid: u32) {
+    LIVE.lock().unwrap().retain(|(live, _)| *live != pid);
+}
+
+/// Kill every child (and, on Unix, its process group) that `run` or
+/// `spawn` started and that is still running. Call on app exit
+/// (`RunEvent::Exit`): children are otherwise left running.
+pub fn kill_all() {
+    kill_where(|_| true);
+}
+
+/// Kill and forget the tracked children whose pid matches.
+fn kill_where(matches: impl Fn(u32) -> bool) {
+    let taken: Vec<_> = {
+        let mut live = LIVE.lock().unwrap();
+        let (taken, kept) = live.drain(..).partition(|(pid, _)| matches(*pid));
+        *live = kept;
+        taken
+    };
+    for (_, child) in taken {
+        kill_and_reap(&child);
+    }
+}
+
+/// Kill a child and its process group. The group is signalled only while
+/// the child is still unreaped, so its pid (= pgid) cannot have been reused.
+fn kill_tree(child: &mut Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if OWN_PROCESS_GROUP.load(Ordering::Relaxed) && matches!(child.try_wait(), Ok(None)) {
+        // Safety: `kill(2)` on the group this child leads; failure is ignored
+        // (the direct kill below still runs).
+        unsafe {
+            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    child.kill()
 }
 
 fn effective_timeout(call_timeout: Option<u64>, entry_timeout: Option<u64>) -> Option<Duration> {
@@ -265,7 +340,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn kill_and_reap(child: &Arc<Mutex<Child>>) {
     let mut child = child.lock().unwrap();
-    let _ = child.kill();
+    let _ = kill_tree(&mut child);
     let _ = child.wait();
 }
 
@@ -288,20 +363,47 @@ fn write_stdin(child: &mut Child, stdin: Option<String>) {
 
 // ── Readers ─────────────────────────────────────────────────────────
 
+/// Most output `run()` keeps per stream; the rest is read and dropped so
+/// the child never blocks on a full pipe, and a marker records the cut.
+const MAX_CAPTURE_BYTES: usize = 10 * 1024 * 1024;
+
 fn collect_reader<R: Read + Send + 'static>(
+    reader: R,
+    buffer: Arc<Mutex<String>>,
+) -> thread::JoinHandle<()> {
+    collect_reader_capped(reader, buffer, MAX_CAPTURE_BYTES)
+}
+
+fn collect_reader_capped<R: Read + Send + 'static>(
     mut reader: R,
     buffer: Arc<Mutex<String>>,
+    cap: usize,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut chunk = [0u8; 8192];
+        let mut kept = 0usize;
+        let mut dropped = 0u64;
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(read) => buffer
-                    .lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&chunk[..read])),
+                Ok(read) => {
+                    let room = cap.saturating_sub(kept);
+                    let take = read.min(room);
+                    if take > 0 {
+                        buffer
+                            .lock()
+                            .unwrap()
+                            .push_str(&String::from_utf8_lossy(&chunk[..take]));
+                        kept += take;
+                    }
+                    dropped += (read - take) as u64;
+                }
             }
+        }
+        if dropped > 0 {
+            buffer.lock().unwrap().push_str(&format!(
+                "\n[app-ly: output truncated, {dropped} more bytes dropped]\n"
+            ));
         }
     })
 }
@@ -370,9 +472,15 @@ fn run_blocking(
         .map(|pipe| collect_reader(pipe, err_buffer.clone()));
 
     let child = Arc::new(Mutex::new(child));
+    let pid = track(&child);
     let deadline = deadline_in(effective_timeout(timeout_ms, entry.timeout_ms));
 
-    match wait_for_exit(&child, &deadline) {
+    let waited = wait_for_exit(&child, &deadline);
+    if !matches!(waited, Wait::Exited(_)) {
+        kill_and_reap(&child);
+    }
+    untrack(pid);
+    match waited {
         Wait::Exited(status) => {
             if let Some(reader) = out_reader {
                 let _ = reader.join();
@@ -389,7 +497,6 @@ fn run_blocking(
             })
         }
         Wait::TimedOut => {
-            kill_and_reap(&child);
             // Small grace period so the readers can drain what the child
             // already wrote; joining could hang on a surviving grandchild.
             thread::sleep(Duration::from_millis(50));
@@ -401,10 +508,7 @@ fn run_blocking(
                 timed_out: true,
             })
         }
-        Wait::Failed(error) => {
-            kill_and_reap(&child);
-            Err(error)
-        }
+        Wait::Failed(error) => Err(error),
     }
 }
 
@@ -443,8 +547,9 @@ pub fn shell_spawn(
         .map_err(|e| format!("spawn \"{}\": {e}", entry.program))?;
 
     let id = next_id();
-    let pid = Some(child.id());
-    let stdin = child.stdin.take();
+    let child_pid = child.id();
+    let pid = Some(child_pid);
+    let stdin = Arc::new(Mutex::new(child.stdin.take()));
 
     let mut drained = Vec::new();
     if let Some(pipe) = child.stdout.take() {
@@ -465,6 +570,7 @@ pub fn shell_spawn(
     }
 
     let child = Arc::new(Mutex::new(child));
+    track(&child);
     let deadline = deadline_in(effective_timeout(timeout_ms, entry.timeout_ms));
     let running = state.running.clone();
     running.lock().unwrap().insert(
@@ -473,7 +579,6 @@ pub fn shell_spawn(
             stdin,
             child: child.clone(),
             deadline: deadline.clone(),
-            pid: pid.unwrap_or_default(),
         },
     );
 
@@ -493,6 +598,7 @@ pub fn shell_spawn(
             }
         };
 
+        untrack(child_pid);
         running.lock().unwrap().remove(&supervisor_id);
 
         // Let the readers finish emitting before the exit event, so a consumer
@@ -522,27 +628,30 @@ pub fn shell_process_write(
     id: String,
     data: String,
 ) -> Result<(), String> {
-    let mut running = state.running.lock().unwrap();
-    let process = running
-        .get_mut(&id)
-        .ok_or_else(|| format!("process {id} not found or already exited"))?;
-    let stdin = process
-        .stdin
+    // The map lock is released before the (possibly blocking) write, so a
+    // child that stops reading cannot stall every other process call.
+    let stdin = stdin_of(&state, &id)?;
+    let mut stdin = stdin.lock().unwrap();
+    let pipe = stdin
         .as_mut()
         .ok_or_else(|| format!("process {id} stdin is already closed"))?;
-    stdin
-        .write_all(data.as_bytes())
-        .and_then(|_| stdin.flush())
+    pipe.write_all(data.as_bytes())
+        .and_then(|_| pipe.flush())
         .map_err(|e| format!("write to process {id}: {e}"))
+}
+
+fn stdin_of(state: &ProcessState, id: &str) -> Result<Arc<Mutex<Option<ChildStdin>>>, String> {
+    let running = state.running.lock().unwrap();
+    running
+        .get(id)
+        .map(|process| process.stdin.clone())
+        .ok_or_else(|| format!("process {id} not found or already exited"))
 }
 
 #[tauri::command(rename_all = "camelCase")]
 pub fn shell_process_close_stdin(state: State<'_, ProcessState>, id: String) -> Result<(), String> {
-    let mut running = state.running.lock().unwrap();
-    let process = running
-        .get_mut(&id)
-        .ok_or_else(|| format!("process {id} not found or already exited"))?;
-    process.stdin.take();
+    let stdin = stdin_of(&state, &id)?;
+    stdin.lock().unwrap().take();
     Ok(())
 }
 
@@ -555,7 +664,7 @@ pub fn shell_process_kill(state: State<'_, ProcessState>, id: String) -> Result<
     .ok_or_else(|| format!("process {id} not found or already exited"))?;
 
     let mut child = child.lock().unwrap();
-    child.kill().map_err(|e| format!("kill process {id}: {e}"))
+    kill_tree(&mut child).map_err(|e| format!("kill process {id}: {e}"))
 }
 
 /// Asks the process to exit so it can run its own shutdown path. On Unix this
@@ -563,9 +672,23 @@ pub fn shell_process_kill(state: State<'_, ProcessState>, id: String) -> Result<
 /// or `kill` if it must go. Windows has no SIGTERM, so it falls back to a
 /// forceful kill and the call reports that it did.
 #[cfg(unix)]
-fn signal_exit(pid: u32, id: &str) -> Result<bool, String> {
-    // Safety: `kill(2)` with a pid we own; failure is reported via errno.
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } == 0 {
+fn signal_exit(child: &mut Child, id: &str) -> Result<bool, String> {
+    // Signal only while the child is unreaped, so its pid (and, when it leads
+    // its own group, its pgid) cannot have been reused — the same rule as
+    // `kill_tree`. An already-exited child has nothing left to ask.
+    if !matches!(child.try_wait(), Ok(None)) {
+        return Ok(true);
+    }
+    let pid = child.id() as libc::pid_t;
+    // When the child leads its own group, signal the group first (like
+    // Ctrl+C in a terminal), the pid alone if that fails.
+    // Safety: `kill(2)` on the group this unreaped child leads.
+    if OWN_PROCESS_GROUP.load(Ordering::Relaxed) && unsafe { libc::kill(-pid, libc::SIGTERM) } == 0
+    {
+        return Ok(true);
+    }
+    // Safety: `kill(2)` on an unreaped child we own; failure is reported via errno.
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
         return Ok(true);
     }
     Err(format!(
@@ -575,7 +698,7 @@ fn signal_exit(pid: u32, id: &str) -> Result<bool, String> {
 }
 
 #[cfg(not(unix))]
-fn signal_exit(_pid: u32, _id: &str) -> Result<bool, String> {
+fn signal_exit(_child: &mut Child, _id: &str) -> Result<bool, String> {
     Ok(false)
 }
 
@@ -592,21 +715,18 @@ pub fn shell_process_exit(
     state: State<'_, ProcessState>,
     id: String,
 ) -> Result<ExitRequest, String> {
-    let (child, pid) = {
+    let child = {
         let running = state.running.lock().unwrap();
-        running
-            .get(&id)
-            .map(|process| (process.child.clone(), process.pid))
+        running.get(&id).map(|process| process.child.clone())
     }
     .ok_or_else(|| format!("process {id} not found or already exited"))?;
 
-    if signal_exit(pid, &id)? {
+    let mut child = child.lock().unwrap();
+    if signal_exit(&mut child, &id)? {
         return Ok(ExitRequest { graceful: true });
     }
 
-    let mut child = child.lock().unwrap();
-    child
-        .kill()
+    kill_tree(&mut child)
         .map_err(|e| format!("kill process {id}: {e}"))
         .map(|_| ExitRequest { graceful: false })
 }
@@ -928,14 +1048,13 @@ mod process_tests {
         let mut command =
             super::build_command(&entry, &PathBuf::from("."), &args).expect("build_command");
         let mut spawned = command.spawn().expect("spawn");
-        let pid = spawned.id();
         let out = spawned.stdout.take().expect("stdout");
         let buffer = Arc::new(Mutex::new(String::new()));
         let reader = super::collect_reader(out, buffer.clone());
 
         std::thread::sleep(Duration::from_millis(200));
         assert!(
-            super::signal_exit(pid, "test").expect("signal"),
+            super::signal_exit(&mut spawned, "test").expect("signal"),
             "SIGTERM sent"
         );
 
@@ -947,6 +1066,72 @@ mod process_tests {
             "the trap handler chose the exit code"
         );
         assert_eq!(buffer.lock().unwrap().trim(), "cleaned");
+    }
+
+    #[test]
+    fn captured_output_is_capped_with_a_marker() {
+        use std::sync::{Arc, Mutex};
+        let buffer = Arc::new(Mutex::new(String::new()));
+        let reader =
+            super::collect_reader_capped(std::io::Cursor::new(vec![b'x'; 100]), buffer.clone(), 10);
+        reader.join().unwrap();
+        let text = buffer.lock().unwrap().clone();
+        assert!(text.starts_with("xxxxxxxxxx\n"), "{text}");
+        assert!(text.contains("90 more bytes dropped"), "{text}");
+    }
+
+    fn alive(pid: i32) -> bool {
+        // Safety: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn gone_soon(pid: i32) -> bool {
+        for _ in 0..100 {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        let (entry, args) = sh("sleep 30 & echo $!; wait");
+        let result = run(entry, args, Some(400), None);
+        assert!(result.timed_out);
+        let grandchild: i32 = result.stdout.trim().parse().expect("grandchild pid");
+        assert!(
+            gone_soon(grandchild),
+            "the grandchild must die with the group"
+        );
+    }
+
+    #[test]
+    fn kill_all_path_ends_tracked_children_and_their_groups() {
+        use std::sync::{Arc, Mutex};
+        let (entry, args) = sh("sleep 30 & echo $!; wait");
+        let mut command =
+            super::build_command(&entry, &PathBuf::from("."), &args).expect("build_command");
+        let mut spawned = command.spawn().expect("spawn");
+        let mut out = spawned.stdout.take().expect("stdout");
+        let child = Arc::new(Mutex::new(spawned));
+        let pid = super::track(&child);
+        assert!(super::LIVE.lock().unwrap().iter().any(|(p, _)| *p == pid));
+
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        while std::io::Read::read(&mut out, &mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        let grandchild: i32 = String::from_utf8(line).unwrap().trim().parse().unwrap();
+
+        // `kill_all` is `kill_where(|_| true)`; other tests' children are
+        // spared here.
+        super::kill_where(|p| p == pid);
+        assert!(!super::LIVE.lock().unwrap().iter().any(|(p, _)| *p == pid));
+        assert!(child.lock().unwrap().try_wait().unwrap().is_some());
+        assert!(gone_soon(grandchild));
     }
 
     #[test]

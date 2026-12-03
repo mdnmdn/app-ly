@@ -36,6 +36,8 @@ port = 4444           # optional; default 4444
 token = "s3cret"      # optional; when set, requests must carry it — see Security
 ```
 
+A non-loopback `host` without a token (from any of the three sources) **refuses to start**.
+
 No `[webdriver]` table at all means the endpoint is off. A `[webdriver]` table with no `enabled`
 key still turns it on — nobody writes the table just to leave it disabled.
 
@@ -49,7 +51,7 @@ CLI flags override `app.toml`, field by field:
 | `--webdriver=4444` | turn it on, on that port |
 | `--webdriver-port 4444` / `--webdriver-port=4444` | set the port (implies on) |
 | `--webdriver-host 127.0.0.1` / `--webdriver-host=…` | set the bind host (implies on) |
-| `--webdriver-token s3cret` / `--webdriver-token=…` | set the shared token (implies on) |
+| `--webdriver-token s3cret` / `--webdriver-token=…` | set the shared token (implies on). Visible in `ps`; prefer `APP_LY_WEBDRIVER_TOKEN` |
 | `--no-webdriver` | force off — beats every other flag and `app.toml` |
 
 Every value flag accepts both `--flag value` and `--flag=value`. Passing a port, host, or token
@@ -57,12 +59,15 @@ without `--webdriver` still turns the endpoint on — asking for a specific port
 you'd do if you didn't want it listening.
 
 Precedence overall: **CLI flags > `[webdriver]` in `app.toml` > built-in defaults**
-(`127.0.0.1:4444`, no token, off).
+(`127.0.0.1:4444`, no token, off). The token has one more source, ordered
+**`--webdriver-token` > `APP_LY_WEBDRIVER_TOKEN` environment variable > `[webdriver] token`**. The
+environment variable only supplies a token; it does not turn the endpoint on. An empty or
+whitespace-only token counts as no token.
 
 ```bash
 npm run tauri dev -- --webdriver
 ./app-ly --webdriver-port 9515
-./app-ly --config ./app.toml --webdriver-host 0.0.0.0 --webdriver-token s3cret
+APP_LY_WEBDRIVER_TOKEN=s3cret ./app-ly --config ./app.toml --webdriver-host 0.0.0.0
 ```
 
 ### Startup behavior
@@ -84,8 +89,8 @@ webdriver: could not listen on 127.0.0.1:4444: <os error>
 ## Platform support
 
 macOS, Windows, and Linux — the same code on all three. Nothing in
-[`webdriver.rs`](../src-tauri/src/webdriver.rs) is `#[cfg]`-gated by OS: it is a `tiny_http`
-listener plus JS evaluated through Tauri's own IPC, and both are portable. The harness sticks to
+[`webdriver.rs`](../src-tauri/src/webdriver.rs) is `#[cfg]`-gated by OS: it is a custom
+HTTP/1.1 listener (`webdriver.rs`) plus JS evaluated through Tauri's own IPC, and both are portable. The harness sticks to
 baseline DOM (`document.evaluate`, `getComputedStyle`, `KeyboardEvent`/`InputEvent`,
 `getClientRects`, `isConnected`) with no vendor-prefixed or engine-specific calls, so it behaves
 the same on each platform's webview.
@@ -151,12 +156,31 @@ the window's page still has to load before the first command that touches the DO
   reachable from off-box, and an early-exit compare would let an attacker recover it byte by byte.
   There is no session-scoped credential — one token gates the whole endpoint, including
   `GET /status`.
-- **Binding a non-loopback host with no token prints a warning** at startup:
-
-  ```
-  webdriver: WARNING — listening on 0.0.0.0:4444 with no token. Anyone who can reach this port
-  can run arbitrary JavaScript in the app.
-  ```
+- **A non-loopback host without a token refuses to start.** The endpoint logs
+  `webdriver: refusing to listen on non-loopback host … without a token` and the app keeps running
+  without it. Set a token (`[webdriver] token`, `--webdriver-token`, or `APP_LY_WEBDRIVER_TOKEN`) or
+  bind `127.0.0.1`.
+- **Browser requests are refused before auth**, the same checks `/mcp` runs:
+  - an `Origin` header that is not a loopback `http(s)` origin gets `403` (so does `Origin: null`);
+  - while bound to loopback, a `Host` header that does not name a loopback host gets `403`, which
+    stops DNS rebinding (an attacker's name pointed at `127.0.0.1`);
+  - a request with a body must carry `Content-Type: application/json`, or it gets `415`. Selenium,
+    WebdriverIO and `curl -H 'Content-Type: application/json'` all do; a bare `curl -d` sends a form
+    type and is refused. Requests with no `Origin` (every non-browser client) pass.
+  These checks stop web pages from reaching the endpoint. They do not replace a token against other
+  local processes.
+- **Limits.** A custom HTTP/1.1 layer: one request per connection, `Connection: close` on every
+  reply. Request line plus headers over 16 KiB get `431`; bodies over 8 MiB get `413` (not read);
+  chunked uploads get `411`; a connection that stalls 30 s (the deadline resets on each read) gets
+  `408`; `Expect: 100-continue` is supported. At most 32 connections are open at once; extra ones
+  get `503`.
+- **`agent-*` windows are hidden.** The built-in/custom agent windows are not listed as handles and
+  cannot be switched to or driven unless a WebDriver token is configured (an agent window can answer
+  a hosted harness's permission prompts).
+- **Errors do not leak the session id.** The "a session is already running" error no longer returns
+  the live id; read it from your own `POST /session` response.
+- **`POST /app-ly/devtools` needs `showDevMenu`.** With `showDevMenu` off the route answers an error
+  (`devtools are disabled (showDevMenu = false in app.toml)`).
 
 State this plainly to anyone deploying it: **reaching the port means running arbitrary JavaScript
 in the app**, with the app's own permissions (file access via `saveFile`/`readFile`, whatever
@@ -200,7 +224,7 @@ of the two a client populates varies by library, so either works.
 ```
 
 **Window handles are Tauri window labels**, not synthetic ids: `"main"` for the main window, and
-`shell-window-N` for each child window opened via `shell.openWindow`. `GET /session/{id}/window/handles`
+`shell-window-N` for each child window opened via `shell.openWindow`, each popup (`target="_blank"` / `window.open`), and each `POST /window/new`. `GET /session/{id}/window/handles`
 lists every open handle with `main` sorted first.
 
 ## Endpoint reference
@@ -226,7 +250,7 @@ Under `/session/{id}`:
 | Method + path | Notes |
 |---|---|
 | `GET`/`POST /timeouts` | `{implicit, pageLoad, script}` in ms |
-| `POST /url` | `{url}` — navigates, then waits for `document.readyState === "complete"` |
+| `POST /url` | `{url}` — navigates, then waits for `document.readyState === "complete"`. In child windows and popups it navigates natively (`http`, `https` or `about:` URLs) and waits for the main-frame load to finish — no JS bridge needed, so `about:blank` works too |
 | `GET /url` | Current `location.href` |
 | `GET /title` | `document.title` |
 | `GET /source` | `documentElement.outerHTML` |
@@ -236,6 +260,7 @@ Under `/session/{id}`:
 | `POST /window` | `{handle}` — switch the driven window and focus it |
 | `DELETE /window` | Closes the current window and returns the remaining handles; refuses with `unsupported operation` on `main` (closing it would quit the app — use `DELETE /session` instead) |
 | `GET`/`POST /window/rect` | `{x, y, width, height}` in physical pixels, read/set via the native window, not JS |
+| `POST /window/new` | Opens a new top-level window on `about:blank` and returns `{handle, type: "window"}` — `type` is always `"window"`, never a tab. The session does not switch to it: `POST /window` first, then `POST /url` before any element or script command. Commands that need the page's JS bridge fail at once with `unsupported operation` ("navigate it first") while a child window is on an `about:` page. At the `app.toml` `maxWindows` limit (default 6 managed child windows) it answers `unsupported operation` with `window limit reached (maxWindows = N)` |
 | `POST /window/minimize`, `/maximize`, `/fullscreen` | Returns the new rect |
 | `POST /element`, `POST /elements` | `{using, value}` — find one / all, from the document root |
 | `POST /element/{id}/element`, `/elements` | Same, scoped to that element |
@@ -257,9 +282,10 @@ Under `/session/{id}`:
 
 | Method + path | Notes |
 |---|---|
-| `GET /app-ly/windows` | Every shell window: handle, title, url, visible, focused, minimized, devtoolsOpen, rect |
+| `GET /app-ly/windows` | Every shell window: handle, openerId, popup, title, url, visible, focused, minimized, devtoolsOpen, rect |
 | `GET /app-ly/logs?lines=N` | Tail of `dataPath/logs/shell.log` — what `shell.log()` writes. Default 200 lines |
 | `POST /app-ly/devtools` | Toggles the Web Inspector on the session's window, returns `{open}` |
+| `GET`/`POST /app-ly/popups` | The View → Allow Popups switch: `GET` returns `{allowed}`; `POST {allowed: bool}` sets it (menu checkbox follows, not persisted). Unticked, popups prompt the user before opening — see the popup section of `js-api.md` |
 
 ## Locator strategies and implicit wait
 
@@ -326,7 +352,7 @@ its whole window layout for free.
 
 Every open shell window, independent of which one the session is currently pointed at — handy for
 picking a `handle` to `POST /window` to, or for confirming a child window opened by
-`shell.openWindow` actually appeared.
+`shell.openWindow` actually appeared. `openerId` is the opening window's handle (or `null`) and `popup` is `true` for windows opened by a page's `_blank` / `window.open`.
 
 ```bash
 curl -s -H "X-Auth-Token: s3cret" localhost:4444/session/$SID/app-ly/windows | jq
@@ -336,6 +362,8 @@ curl -s -H "X-Auth-Token: s3cret" localhost:4444/session/$SID/app-ly/windows | j
 [
   {
     "handle": "main",
+    "openerId": null,
+    "popup": false,
     "title": "My App",
     "url": "shell://localhost/index.html",
     "visible": true,
@@ -359,8 +387,7 @@ curl -s localhost:4444/session/$SID/app-ly/logs?lines=50 | jq -r '.value.lines[]
 ### `POST /app-ly/devtools`
 
 Toggles the native Web Inspector on the session's window and reports the new state — useful for
-popping DevTools open right before a failure to eyeball the page, without going near the app's own
-`showDevMenu` shortcut.
+popping DevTools open right before a failure to eyeball the page. Refused unless `showDevMenu` is enabled.
 
 ```bash
 curl -s -X POST localhost:4444/session/$SID/app-ly/devtools
@@ -473,5 +500,7 @@ three.
 | `invalid session id` | Either no session exists yet, or the `{id}` in the URL doesn't match the one active session's id (only one session runs at a time) |
 | `stale element reference` | The element was detached, or the page navigated/reloaded since you found it — re-run the `find` |
 | `no such window` | The `handle` doesn't match any currently open window — check `GET /session/{id}/window/handles` or `GET /app-ly/windows` |
+| `403` with `origin not allowed` / `host not allowed` | A browser sent the request, or a proxy rewrote `Host`. Call the endpoint directly on `127.0.0.1`/`localhost` |
+| `415` | The request has a body but no `Content-Type: application/json` |
 | `401` on every request | A `token` is configured and your request is missing `Authorization: Bearer <token>` / `X-Auth-Token: <token>`, or it doesn't match. The W3C error set has no auth code, so the body reads `unknown error` with the message `missing or invalid webdriver token` |
 | `element not interactable` on click/value/clear | The element isn't displayed (zero size, `display:none`, `visibility:hidden`, `opacity:0`) or is disabled — check `GET /element/{id}/displayed` and `/enabled` first |

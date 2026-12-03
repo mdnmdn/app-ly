@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Agent Chat</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<!-- Shell only: every component inside is rendered by lib.js; demo.js supplies data + the scripted agent. -->
+<div class="app" id="app">
+  <aside class="rail" data-od-id="session-rail">
+    <div class="rail-head">
+      <span class="brand">Agent Chat</span>
+      <button class="icon-btn" id="themeBtn" aria-label="Theme" aria-haspopup="true" aria-expanded="false" aria-controls="themePop" title="Theme" data-od-id="theme-btn"><svg class="ic"><use href="#i-palette"/></svg></button>
+    </div>
+    <div class="theme-pop" id="themePop" hidden data-od-id="theme-picker"></div>
+    <div class="rail-actions">
+      <button class="btn btn-secondary" id="newBtn" data-od-id="new-session-btn"><svg class="ic"><use href="#i-plus"/></svg>New session<kbd>⌘N</kbd></button>
+      <label class="search" data-od-id="session-search"><svg class="ic"><use href="#i-search"/></svg><input id="search" placeholder="Search sessions" aria-label="Search sessions" /></label>
+    </div>
+    <nav class="sessions" id="sessions" aria-label="Sessions" data-od-id="session-list"></nav>
+    <div class="rail-foot"><span id="sessCount" class="num"></span></div>
+  </aside>
+
+  <div class="scrim" id="scrim"></div>
+  <main class="main" id="main" data-od-id="chat-main">
+    <header class="head" data-od-id="session-header">
+      <button class="icon-btn menu-btn" id="menuBtn" aria-label="Show sessions"><svg class="ic"><use href="#i-menu"/></svg></button>
+      <div class="head-title">
+        <div class="title-row">
+          <button class="status-ind" id="statusInd" type="button" aria-describedby="statusTip" data-od-id="agent-status"><span class="sdot"></span><span class="status-tip" role="tooltip" id="statusTip"></span></button>
+          <h1 id="title"></h1>
+        </div>
+        <div class="meta-line" id="metaLine" data-od-id="session-meta"></div>
+      </div>
+      <div class="usage" id="usage" data-od-id="token-usage"></div>
+      <div class="head-actions" id="headActions" data-od-id="session-actions"></div>
+    </header>
+    <div class="thread" id="thread" role="region" aria-label="Conversation" tabindex="-1" data-od-id="thread"><div class="thread-inner" id="threadInner"></div></div>
+    <div class="composer-wrap" id="composerWrap" data-od-id="composer"></div>
+    <input type="file" id="fileInput" multiple hidden />
+  </main>
+</div>
+<div class="sr-only" role="status" aria-live="polite" id="announce"></div>
+
+<script src="lib.js"></script>
+<script src="demo.js"></script>
+</body>
+</html>

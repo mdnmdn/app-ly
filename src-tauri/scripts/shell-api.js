@@ -527,9 +527,15 @@
           title: options.title,
           width: options.width,
           height: options.height,
+          target: options.target,
+          popups: options.popups,
         },
       }),
     closeWindow: (id) => window.__TAURI__.core.invoke("shell_close_window", { id }),
+    listWindows: () => window.__TAURI__.core.invoke("shell_list_windows"),
+    getPopupsAllowed: () => window.__TAURI__.core.invoke("shell_get_popups_allowed"),
+    setPopupsAllowed: (allowed) =>
+      window.__TAURI__.core.invoke("shell_set_popups_allowed", { allowed: !!allowed }),
     getWindowBody: (id) =>
       window.__TAURI__.core.invoke("shell_get_window_body", { id }),
     evalWindow: (id, code) =>
@@ -556,6 +562,10 @@
     onWindowLoaded: (callback) =>
       window.__TAURI__.event.listen("shell://window-loaded", (event) =>
         callback(event.payload.id, event.payload.url),
+      ),
+    onWindowOpened: (callback) =>
+      window.__TAURI__.event.listen("shell://window-opened", (event) =>
+        callback(event.payload),
       ),
     onWindowClosed: (callback) =>
       window.__TAURI__.event.listen("shell://window-closed", (event) =>
@@ -588,7 +598,7 @@
 
     // ── WebSocket Server ──────────────────────────────────────────────
     wsStart: (options = {}) =>
-      window.__TAURI__.core.invoke("shell_ws_start", { port: options.port || null }),
+      window.__TAURI__.core.invoke("shell_ws_start", { port: options.port || null, allowedOrigins: options.allowedOrigins || null }),
     wsSend: (id, data) =>
       window.__TAURI__.core.invoke("shell_ws_send", { id, data }),
     wsClose: (id) =>

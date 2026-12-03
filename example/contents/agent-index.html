@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Chat</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg-primary: #f4f4f5;
+      --bg-secondary: #fff;
+      --text-primary: #18181b;
+      --text-secondary: #52525b;
+      --border: #e4e4e7;
+    }
+    
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg-primary: #09090b;
+        --bg-secondary: #18181b;
+        --text-primary: #fafafa;
+        --text-secondary: #a1a1aa;
+        --border: #3f3f46;
+      }
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    
+    body {
+      font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg-primary);
+      color: var(--text-primary);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .header {
+      background: var(--bg-secondary);
+      border-bottom: 1px solid var(--border);
+      padding: 16px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .header h1 { font-size: 1.25rem; font-weight: 600; }
+    
+    .header .controls { display: flex; gap: 8px; }
+    
+    .header button {
+      padding: 8px 16px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-primary);
+      border-radius: 6px;
+      cursor: pointer;
+      font: inherit;
+    }
+
+    .header button:hover { background: var(--bg-primary); }
+
+    .main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      max-width: 1200px;
+      margin: 0 auto;
+      width: 100%;
+      padding: 24px;
+    }
+
+    .chat-container {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      overflow: hidden;
+    }
+
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .message {
+      display: flex;
+      gap: 12px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      max-width: 80%;
+    }
+
+    .message.user {
+      align-self: flex-end;
+      background: #3b82f6;
+      color: white;
+      border-bottom-right-radius: 0;
+    }
+
+    .message.agent {
+      align-self: flex-start;
+      background: var(--bg-secondary);
+      border: 1px solid var(--border);
+      border-bottom-left-radius: 0;
+    }
+
+    .message.system {
+      align-self: center;
+      background: var(--bg-primary);
+      color: var(--text-secondary);
+      font-size: 0.875rem;
+      padding: 8px 12px;
+      border-radius: 20px;
+    }
+
+    .message-content { white-space: pre-wrap; word-break: break-word; }
+    .message-time { font-size: 0.75rem; opacity: 0.7; margin-top: 4px; }
+
+    .input-area {
+      display: flex;
+      gap: 12px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .input-area input {
+      flex: 1;
+      padding: 12px 16px;
+      border: 1px solid var(--border);
+      background: var(--bg-secondary);
+      color: var(--text-primary);
+      border-radius: 8px;
+      font: inherit;
+    }
+
+    .input-area input:focus { outline: none; border-color: #3b82f6; }
+
+    .input-area button {
+      padding: 12px 24px;
+      background: #3b82f6;
+      color: white;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      font: inherit;
+    }
+
+    .input-area button:hover { background: #2563eb; }
+    .input-area button:disabled { background: var(--border); cursor: not-allowed; }
+
+    .status-bar {
+      padding: 12px 24px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.875rem;
+      color: var(--text-secondary);
+    }
+
+    .status-indicator { display: flex; align-items: center; gap: 8px; }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+    }
+
+    .status-dot.connected { background: #22c55e; }
+    .status-dot.connecting { background: #f59e0b; }
+
+    .typing-indicator { display: flex; gap: 4px; }
+    .typing-indicator span {
+      width: 8px;
+      height: 8px;
+      background: var(--text-secondary);
+      border-radius: 50%;
+      animation: bounce 1.4s infinite ease-in-out;
+    }
+    .typing-indicator span:nth-child(1) { animation-delay: -0.32s; }
+    .typing-indicator span:nth-child(2) { animation-delay: -0.16s; }
+
+    @keyframes bounce {
+      0%, 80%, 100% { transform: scale(0); }
+      40% { transform: scale(1); }
+    }
+
+    .welcome-message {
+      text-align: center;
+      padding: 48px 24px;
+      color: var(--text-secondary);
+    }
+
+    .welcome-message h2 { color: var(--text-primary); margin-bottom: 12px; }
+    .welcome-message p { max-width: 400px; margin: 0 auto; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <h1>Agent Chat</h1>
+    <div class="controls">
+      <button id="refresh-btn" title="Refresh">↻</button>
+      <button id="clear-btn" title="Clear Chat">×</button>
+      <button id="close-btn" title="Close">✕</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <div class="chat-container">
+      <div class="messages" id="messages">
+        <div class="welcome-message">
+          <h2>Welcome to Agent Chat</h2>
+          <p>Start a conversation with your AI agent. It can help you develop, test, and debug your app-ly application.</p>
+        </div>
+      </div>
+      
+      <div class="input-area">
+        <input type="text" id="input" placeholder="Type your message..." autocomplete="off" disabled />
+        <button id="send-btn" disabled>Send</button>
+      </div>
+    </div>
+  </main>
+
+  <div class="status-bar">
+    <div class="status-indicator">
+      <span class="status-dot"></span>
+      <span id="status-text">Disconnected</span>
+    </div>
+    <div id="agent-info">No agent selected</div>
+  </div>
+
+  <script>
+    (function() {
+      'use strict';
+
+      const messagesEl = document.getElementById('messages');
+      const inputEl = document.getElementById('input');
+      const sendBtn = document.getElementById('send-btn');
+      const refreshBtn = document.getElementById('refresh-btn');
+      const clearBtn = document.getElementById('clear-btn');
+      const closeBtn = document.getElementById('close-btn');
+      const statusText = document.getElementById('status-text');
+      const agentInfo = document.getElementById('agent-info');
+
+      let agentSession = null;
+      let isConnected = false;
+
+      const hasShellApi = typeof window !== 'undefined' && window.shell;
+
+      function updateStatus(connected, text, agentName = null) {
+        isConnected = connected;
+        statusText.textContent = text;
+        
+        const dot = document.querySelector('.status-dot');
+        if (dot) {
+          dot.className = 'status-dot';
+          if (connected) dot.classList.add('connected');
+          else dot.classList.add('disconnected');
+        }
+
+        if (agentName) agentInfo.textContent = `Agent: ${agentName}`;
+        inputEl.disabled = !connected;
+        sendBtn.disabled = !connected;
+      }
+
+      function addMessage(role, content) {
+        const messageEl = document.createElement('div');
+        messageEl.className = `message ${role}`;
+        
+        const contentEl = document.createElement('div');
+        contentEl.className = 'message-content';
+        contentEl.textContent = content;
+        
+        messageEl.appendChild(contentEl);
+        messagesEl.appendChild(messageEl);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+
+        const welcomeMsg = document.querySelector('.welcome-message');
+        if (welcomeMsg) welcomeMsg.remove();
+      }
+
+      function showTypingIndicator() {
+        const typingEl = document.createElement('div');
+        typingEl.className = 'message agent typing-indicator';
+        typingEl.innerHTML = '<span></span><span></span><span></span>';
+        messagesEl.appendChild(typingEl);
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
+      function hideTypingIndicator() {
+        const typingIndicator = document.querySelector('.typing-indicator');
+        if (typingIndicator) typingIndicator.remove();
+      }
+
+      async function initializeAgent() {
+        if (!hasShellApi) {
+          updateStatus(false, 'Shell API not available');
+          addMessage('system', 'Agent chat requires app-ly shell API.');
+          return;
+        }
+
+        try {
+          updateStatus(false, 'Connecting...');
+
+          const isEnabled = await window.shell.agent.isEnabled();
+          if (!isEnabled) {
+            updateStatus(false, 'Agent not enabled');
+            addMessage('system', 'Agent hosting is not enabled. Add an [agent] table to app.toml.');
+            return;
+          }
+
+          const { harnesses, builtin } = await window.shell.agent.listHarnesses();
+          const config = await window.shell.agent.config();
+          const harness = (harnesses[0] && harnesses[0].name)
+            || builtin[0] || 'claude';
+          const model = (config && config.defaultModel) || null;
+
+          const session = await window.shell.agent.start({
+            harness,
+            model,
+            instructions: 'You are an AI assistant embedded in this app.',
+          });
+
+          agentSession = session;
+          window.shell.agent.onUpdate(onAgentEvent);
+          updateStatus(true, 'Connected', `${session.name || harness}`);
+          addMessage('system', `Agent session started (${session.harness}).`);
+        } catch (error) {
+          console.error('Failed to initialize agent:', error);
+          updateStatus(false, 'Connection failed');
+          addMessage('system', `Failed to start agent: ${error.message || String(error)}`);
+        }
+      }
+
+      // Stream the session events into the chat.
+      let streamingEl = null;
+
+      function onAgentEvent({ sessionId, event }) {
+        if (!agentSession || sessionId !== agentSession.sessionId) return;
+        const type = event && event.type;
+
+        if (type === 'session_update') {
+          const update = event.update || {};
+          if (update.sessionUpdate === 'agent_message_chunk') {
+            const text = update.content && update.content.text;
+            if (!text) return;
+            if (!streamingEl) {
+              streamingEl = document.createElement('div');
+              streamingEl.className = 'message agent';
+              const contentEl = document.createElement('div');
+              contentEl.className = 'message-content';
+              streamingEl.appendChild(contentEl);
+              messagesEl.appendChild(streamingEl);
+            }
+            streamingEl.querySelector('.message-content').textContent += text;
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          } else if (update.sessionUpdate === 'user_message_chunk') {
+            const text = update.content && update.content.text;
+            if (text) addMessage('user', text);
+          } else if (update.sessionUpdate === 'tool_call') {
+            addMessage('system', `tool call: ${update.toolName || update.title || ''}`);
+          }
+        } else if (type === 'permission_request') {
+          const option = (event.options && event.options[0]) || null;
+          const optionId = option ? option.optionId : null;
+          addMessage('system', `permission requested: ${event.toolCall ? (event.toolCall.title || event.toolCall.kind || '') : ''} -> ${option ? option.name : 'cancelled'}`);
+          window.shell.agent
+            .answerPermission(sessionId, event.requestId, optionId)
+            .catch(() => {});
+        } else if (type === 'turn_ended') {
+          streamingEl = null;
+          hideTypingIndicator();
+        } else if (type === 'session_ended') {
+          streamingEl = null;
+          agentSession = null;
+          updateStatus(false, 'Session ended');
+          addMessage('system', `Session ended: ${event.reason || ''}`);
+        }
+      }
+
+      async function sendMessage() {
+        const text = inputEl.value.trim();
+        if (!text || !isConnected || !agentSession) return;
+
+        addMessage('user', text);
+        inputEl.value = '';
+        streamingEl = null;
+        showTypingIndicator();
+
+        try {
+          await window.shell.agent.send(agentSession.sessionId, text);
+        } catch (error) {
+          hideTypingIndicator();
+          addMessage('system', `Error: ${error.message || String(error)}`);
+        }
+      }
+
+      function clearChat() {
+        messagesEl.innerHTML = '';
+        const welcomeMsg = document.createElement('div');
+        welcomeMsg.className = 'welcome-message';
+        welcomeMsg.innerHTML = '<h2>Welcome to Agent Chat</h2><p>Start a conversation with your AI agent.</p>';
+        messagesEl.appendChild(welcomeMsg);
+      }
+
+      function closeWindow() {
+        if (hasShellApi && window.shell && window.shell.closeWindow) {
+          window.shell.closeWindow();
+        } else {
+          window.close();
+        }
+      }
+
+      async function refresh() {
+        if (agentSession) {
+          try {
+            await window.shell.agent.stop(agentSession.sessionId);
+          } catch (error) {}
+          agentSession = null;
+        }
+        clearChat();
+        initializeAgent();
+      }
+
+      sendBtn.addEventListener('click', sendMessage);
+      inputEl.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendMessage();
+        }
+      });
+      
+      refreshBtn.addEventListener('click', refresh);
+      clearBtn.addEventListener('click', clearChat);
+      closeBtn.addEventListener('click', closeWindow);
+
+      if (hasShellApi) {
+        initializeAgent();
+      } else {
+        setTimeout(() => {
+          if (!hasShellApi) {
+            addMessage('system', 'This page requires app-ly shell API.');
+          }
+        }, 1000);
+      }
+
+      window.addEventListener('beforeunload', () => {
+        if (agentSession && hasShellApi) {
+          window.shell.agent.stop(agentSession.sessionId).catch(() => {});
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

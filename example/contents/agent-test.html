@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>app-ly Agent Test</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            max-width: 860px;
+            margin: 40px auto;
+            padding: 20px;
+            background: #f5f5f5;
+            color: #333;
+        }
+        .section {
+            background: white;
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 20px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+        .section h2 { margin-top: 0; border-bottom: 1px solid #eee; padding-bottom: 10px; }
+        button {
+            background: #0078d4; color: white; border: none; padding: 10px 16px;
+            border-radius: 4px; cursor: pointer; font-size: 14px;
+            margin: 4px 8px 4px 0;
+        }
+        button:hover { background: #005a9e; }
+        input {
+            padding: 8px; border: 1px solid #ddd; border-radius: 4px;
+            font-size: 14px; margin: 4px 8px 4px 0; min-width: 200px;
+        }
+        .output {
+            background: #1e1e1e; color: #d4d4d4; padding: 15px; border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', monospace; font-size: 12px;
+            white-space: pre-wrap; max-height: 320px; overflow-y: auto;
+        }
+        .success { color: #4ade80; }
+        .error { color: #f87171; }
+    </style>
+</head>
+<body>
+    <h1>app-ly Agent Test</h1>
+
+    <div class="section">
+        <h2>Setup</h2>
+        <button onclick="testEnabled()">Is enabled</button>
+        <button onclick="testInitialize()">Initialize</button>
+        <button onclick="testListHarnesses()">List harnesses</button>
+        <button onclick="registerTestTool()">Register test tool</button>
+        <button onclick="registerTestResource()">Register test resource</button>
+        <button onclick="testListTools()">List tools/resources</button>
+    </div>
+
+    <div class="section">
+        <h2>Session</h2>
+        <input id="harness" placeholder="harness (e.g. claude)" value="claude">
+        <input id="prompt" placeholder="prompt to send" value="Say hello in one sentence.">
+        <button onclick="startSession()">Start session</button>
+        <button onclick="sendPrompt()">Send prompt</button>
+        <button onclick="cancelTurn()">Cancel</button>
+        <button onclick="stopSession()">Stop</button>
+        <button onclick="listSessions()">List sessions</button>
+        <p>Requires a session to be running; permission requests appear in the output log.</p>
+    </div>
+
+    <div class="section">
+        <h2>Output</h2>
+        <div id="output" class="output"></div>
+        <button onclick="clearOutput()">Clear</button>
+    </div>
+
+    <script>
+        const log = (message, type = "info") => {
+            const output = document.getElementById("output");
+            const time = new Date().toLocaleTimeString();
+            const entry = document.createElement("div");
+            entry.innerHTML = `<span class="${type}">[${time}]</span> ${message}`;
+            output.appendChild(entry);
+            output.scrollTop = output.scrollHeight;
+        };
+        const clearOutput = () => { document.getElementById("output").innerHTML = ""; };
+        const esc = (value) => String(JSON.stringify(value, null, 2)).replace(/</g, "&lt;");
+
+        let currentSessionId = null;
+
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        async function waitForShell() {
+            for (let i = 0; i < 50 && !(window.shell && window.shell.agent); i++) await wait(100);
+            if (!(window.shell && window.shell.agent)) throw new Error("window.shell.agent not available");
+            return window.shell.agent;
+        }
+
+        async function testEnabled() {
+            try {
+                const agent = await waitForShell();
+                const enabled = await agent.isEnabled();
+                log(`agent enabled: ${enabled}`, enabled ? "success" : "error");
+                const config = await agent.config();
+                log(`config: ${esc(config)}`);
+            } catch (error) { log(`error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function testInitialize() {
+            try {
+                const agent = await waitForShell();
+                const result = await agent.initialize();
+                log(`initialize: ${esc(result)}`, "success");
+            } catch (error) { log(`initialize error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function testListHarnesses() {
+            try {
+                const agent = await waitForShell();
+                const result = await agent.listHarnesses();
+                log(`harnesses: ${esc(result)}`, "info");
+            } catch (error) { log(`error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function registerTestTool() {
+            try {
+                const agent = await waitForShell();
+                const result = await agent.registerTool({
+                    name: "app_get_status",
+                    description: "Reports the app's current status and the time.",
+                    inputSchema: {
+                        type: "object",
+                        properties: { verbose: { type: "boolean", description: "Include extra detail" } },
+                        required: [],
+                    },
+                    handler: async (args) => ({
+                        status: "running",
+                        verbose: args.verbose === true,
+                        time: new Date().toISOString(),
+                    }),
+                });
+                log(`tool registered: ${esc(result)}`, "success");
+            } catch (error) { log(`register tool error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function registerTestResource() {
+            try {
+                const agent = await waitForShell();
+                const result = await agent.registerResource({
+                    uri: "app://notes",
+                    name: "notes",
+                    description: "The app's notes",
+                    mimeType: "application/json",
+                    handler: async () => ({ notes: ["first note", "second note"] }),
+                });
+                log(`resource registered: ${esc(result)}`, "success");
+            } catch (error) { log(`register resource error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function testListTools() {
+            try {
+                const agent = await waitForShell();
+                const tools = await agent.listTools();
+                const resources = await agent.listResources();
+                log(`tools: ${esc(tools)}\nresources: ${esc(resources)}`, "info");
+            } catch (error) { log(`error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function startSession() {
+            try {
+                const agent = await waitForShell();
+                const harness = document.getElementById("harness").value.trim();
+                const session = await agent.start({ harness });
+                currentSessionId = session.sessionId;
+                log(`session started: ${esc(session)}`, "success");
+            } catch (error) { log(`start error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function sendPrompt() {
+            try {
+                const agent = await waitForShell();
+                if (!currentSessionId) throw new Error("no session; start one first");
+                const text = document.getElementById("prompt").value;
+                await agent.send(currentSessionId, text);
+                log("prompt sent", "success");
+            } catch (error) { log(`send error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function cancelTurn() {
+            try {
+                const agent = await waitForShell();
+                if (!currentSessionId) throw new Error("no session");
+                await agent.cancel(currentSessionId);
+                log("turn cancelled", "success");
+            } catch (error) { log(`cancel error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function stopSession() {
+            try {
+                const agent = await waitForShell();
+                if (!currentSessionId) throw new Error("no session");
+                await agent.stop(currentSessionId);
+                log("session stopped", "success");
+                currentSessionId = null;
+            } catch (error) { log(`stop error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        async function listSessions() {
+            try {
+                const agent = await waitForShell();
+                const sessions = await agent.listSessions();
+                log(`sessions: ${esc(sessions)}`, "info");
+            } catch (error) { log(`error: ${esc(error.message || error)}`, "error"); }
+        }
+
+        window.addEventListener("load", async () => {
+            try {
+                const agent = await waitForShell();
+                agent.onUpdate(({ sessionId, event }) => {
+                    const type = event && event.type;
+                    if (type === "session_update") {
+                        const update = event.update || {};
+                        if (update.sessionUpdate === "agent_message_chunk") {
+                            log(`text: ${esc(update.content ? update.content.text : update)}`);
+                        } else {
+                            log(`update: ${esc(update)}`);
+                        }
+                    } else if (type === "permission_request") {
+                        log(`permission request: ${esc(event)}`, "error");
+                        // Auto-approve the first option for testing.
+                        const option = event.options && event.options[0];
+                        agent.answerPermission(sessionId, event.requestId, option && option.optionId)
+                            .then(() => log("permission answered", "success"))
+                            .catch((e) => log(`answer error: ${esc(e.message || e)}`, "error"));
+                    } else {
+                        log(`event: ${esc(event)}`, type === "session_ended" ? "error" : "success");
+                    }
+                });
+                log("listening for agent events", "info");
+            } catch (error) { log(`listener error: ${esc(error.message || error)}`, "error"); }
+        });
+    </script>
+</body>
+</html>

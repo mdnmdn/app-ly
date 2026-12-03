@@ -3,6 +3,10 @@ use std::path::{Path, PathBuf};
 
 /// Folder where a deployed `app.toml` lives: next to the `.app` on macOS,
 /// or the directory containing the executable elsewhere.
+///
+/// On macOS a bare executable (e.g. `target/debug/app-ly` from `tauri dev`)
+/// is **not** a deployment: no folder beside it wins config discovery, so a
+/// stray `app.toml` in `target/` cannot shadow the project root.
 pub fn deploy_folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {e}"))?;
     let exe_dir = exe
@@ -31,8 +35,11 @@ pub fn deploy_folder() -> Result<PathBuf, String> {
                 return Ok(deploy_dir.to_path_buf());
             }
         }
+
+        return Err("bare executable is not inside an app bundle".to_string());
     }
 
+    #[allow(unreachable_code)]
     Ok(exe_dir.to_path_buf())
 }
 
@@ -135,6 +142,13 @@ mod tests {
             allowed_commands: Vec::new(),
             ai: None,
             webdriver: None,
+            agent: None,
+            mcp: None,
+            popups: None,
+            allow_popups: None,
+            max_windows: None,
+            content_security_policy: None,
+            allow_sibling_config: None,
         }
     }
 

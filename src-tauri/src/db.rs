@@ -82,6 +82,12 @@ impl ToSql for SqlParam {
     }
 }
 
+/// A database name is a plain file name in the data root. Beyond the path
+/// rules, the data root's reserved names are refused for every caller
+/// (webview, CLI, MCP): dot-files and the files a hosted harness reads
+/// there (`CLAUDE.md`, `AGENTS.md`, `.mcp.json`, ...) plus the `agent`
+/// directory its work tree lives in. SQLite would otherwise create, or
+/// occupy, them. No extension is required.
 fn validate_db_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.contains('/')
@@ -91,21 +97,111 @@ fn validate_db_name(name: &str) -> Result<(), String> {
     {
         return Err("invalid database name".into());
     }
-    Ok(())
+    crate::agent::security::validate_not_reserved(name)
+        .map_err(|e| format!("invalid database name: {e}"))
 }
 
+/// The database file for `name`, which must stay inside the data root after
+/// symlinks are resolved: a symlink planted in the data root (by a file
+/// tool, an agent, another process) must not let SQLite open or create a
+/// file elsewhere. A dangling symlink is refused too — SQLite would create
+/// its target.
 fn db_path(state: &ShellState, name: &str) -> Result<PathBuf, String> {
     validate_db_name(name)?;
     let path = state.data_root.join(name);
     if !path.starts_with(&state.data_root) {
         return Err("path escape".into());
     }
-    Ok(path)
+    let root = std::fs::canonicalize(&state.data_root)
+        .map_err(|e| format!("resolve data directory: {e}"))?;
+    match std::fs::symlink_metadata(&path) {
+        // Not there yet: SQLite creates a plain file in the data root.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(root.join(name)),
+        Err(e) => Err(format!("open database: {e}")),
+        Ok(_) => {
+            let resolved = std::fs::canonicalize(&path)
+                .map_err(|_| "database path escapes the data directory".to_string())?;
+            if resolved.starts_with(&root) && resolved != root {
+                Ok(resolved)
+            } else {
+                Err("database path escapes the data directory".into())
+            }
+        }
+    }
 }
 
 fn open_connection(state: &ShellState, name: &str) -> Result<Connection, String> {
     let path = db_path(state, name)?;
-    Connection::open(path).map_err(|e| format!("open database: {e}"))
+    let conn = Connection::open(path).map_err(|e| format!("open database: {e}"))?;
+    confine_to_file(&conn)?;
+    Ok(conn)
+}
+
+/// SQLite authorizer: refuse every `ATTACH` that could name a file.
+/// `ATTACH` (and `VACUUM INTO`, which attaches its target) would read or
+/// write any path the process can reach, escaping the data directory the
+/// database name is confined to.
+///
+/// SQLite hands the authorizer the filename only when it is a string
+/// literal; for a bound parameter (`ATTACH ?1`) or an expression
+/// (`ATTACH ('a'||'b')`) `arg1` is NULL and the real name is only known at
+/// run time — so NULL is refused too. What stays allowed is a non-null
+/// empty name — a private temporary database, what a plain `VACUUM`
+/// attaches internally (as the literal `''`) — and `:memory:`.
+unsafe extern "C" fn deny_file_attach(
+    _user_data: *mut std::os::raw::c_void,
+    action: std::os::raw::c_int,
+    arg1: *const std::os::raw::c_char,
+    _arg2: *const std::os::raw::c_char,
+    _arg3: *const std::os::raw::c_char,
+    _arg4: *const std::os::raw::c_char,
+) -> std::os::raw::c_int {
+    use rusqlite::ffi;
+    if action != ffi::SQLITE_ATTACH {
+        return ffi::SQLITE_OK;
+    }
+    if arg1.is_null() {
+        return ffi::SQLITE_DENY;
+    }
+    // SAFETY: SQLite passes a NUL-terminated string valid for this call.
+    let target = unsafe { std::ffi::CStr::from_ptr(arg1) }.to_bytes();
+    if target.is_empty() || target == b":memory:" {
+        ffi::SQLITE_OK
+    } else {
+        ffi::SQLITE_DENY
+    }
+}
+
+/// Most databases a connection may have attached besides `main` and
+/// `temp`. A plain `VACUUM` attaches one transient database (its temporary
+/// copy) and counts against this limit, so it must stay at least 1; with 1
+/// the only other use is a single `:memory:` attach (while that is attached,
+/// `VACUUM` fails with "too many attached databases" until it is detached).
+/// A second layer behind the authorizer: even a filename it let through
+/// could not be attached alongside another.
+const MAX_ATTACHED: std::os::raw::c_int = 1;
+
+/// Keep a connection to its one database file: install the authorizer
+/// above and cap attached databases. Applied to every connection (webview
+/// `dbQuery`/`dbExecute`, the MCP `db_*` tools, the CLI), none of which has
+/// a use for `ATTACH`. Raw FFI because rusqlite's safe `authorizer` and
+/// `limit` need its `hooks` / `limits` features, which this build does not
+/// enable.
+fn confine_to_file(conn: &Connection) -> Result<(), String> {
+    use rusqlite::ffi;
+    // SAFETY: the handle is live for `conn`'s lifetime, the callback is a
+    // plain function with no user data, and SQLite drops it on close.
+    let rc = unsafe {
+        ffi::sqlite3_set_authorizer(conn.handle(), Some(deny_file_attach), std::ptr::null_mut())
+    };
+    if rc != ffi::SQLITE_OK {
+        return Err(format!("install database authorizer: error {rc}"));
+    }
+    // SAFETY: as above; `sqlite3_limit` only reads/writes the handle's limits.
+    unsafe {
+        ffi::sqlite3_limit(conn.handle(), ffi::SQLITE_LIMIT_ATTACHED, MAX_ATTACHED);
+    }
+    Ok(())
 }
 
 fn lock_inner(db: &DbState) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
@@ -289,10 +385,7 @@ pub fn db_execute(
             .map_err(|e| format!("execute query: {e}"))?;
 
         Ok(ExecuteResult {
-            changes: connection
-                .changes()
-                .try_into()
-                .map_err(|_| "changes count overflow".to_string())?,
+            changes: connection.changes(),
             last_insert_rowid: connection.last_insert_rowid(),
         })
     })
@@ -325,10 +418,15 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    /// A fresh directory per call. The counter matters: macOS clocks tick
+    /// in microseconds, so parallel tests could otherwise share (and
+    /// delete) one another's directory.
     fn temp_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "app-ly-db-{}-{}",
+            "app-ly-db-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -400,6 +498,282 @@ mod tests {
         assert_eq!(cached_count(&db), 0);
         std::fs::remove_file(dir.join("app.db")).expect("idle close must free the db file");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_and_vacuum_into_cannot_leave_the_data_root() {
+        let (dir, shell, db) = setup_with_timeout(Duration::from_secs(30));
+        let outside = temp_dir();
+        let target = outside.join("escaped.db");
+        let target_sql = target.to_string_lossy().replace('\'', "''");
+
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "CREATE TABLE t (id INTEGER)".into(),
+            None,
+        )
+        .unwrap();
+
+        // ATTACH of any file is refused, through either entry point...
+        let attach = format!("ATTACH DATABASE '{target_sql}' AS x");
+        let error = db_execute(&shell, &db, "app.db".into(), attach.clone(), None).unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+        assert!(db_query(&shell, &db, "app.db".into(), attach, None).is_err());
+        let uri = format!("ATTACH DATABASE 'file:{target_sql}?mode=rwc' AS x");
+        assert!(db_execute(&shell, &db, "app.db".into(), uri, None).is_err());
+
+        // ...and so is VACUUM INTO, which attaches its target.
+        let vacuum_into = format!("VACUUM INTO '{target_sql}'");
+        let error = db_execute(&shell, &db, "app.db".into(), vacuum_into, None).unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+        assert!(
+            !target.exists(),
+            "nothing may be written outside the data root"
+        );
+
+        // A plain VACUUM and an in-memory attach still work.
+        db_execute(&shell, &db, "app.db".into(), "VACUUM".into(), None).unwrap();
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH ':memory:' AS mem".into(),
+            None,
+        )
+        .unwrap();
+
+        close_cached(&db, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn attach_of_a_non_literal_filename_is_refused() {
+        let (dir, shell, db) = setup_with_timeout(Duration::from_secs(30));
+        let outside = temp_dir();
+        let target = outside.join("escaped.db");
+        let target_text = target.to_string_lossy().into_owned();
+
+        // A bound parameter: the authorizer sees NULL, not the path.
+        let error = db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH ?1 AS x".into(),
+            Some(vec![Value::String(target_text.clone())]),
+        )
+        .unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+        assert!(db_query(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH ?1 AS x".into(),
+            Some(vec![Value::String(target_text.clone())]),
+        )
+        .is_err());
+
+        // An expression, also NULL to the authorizer — even one that
+        // evaluates to an allowed name.
+        let (head, tail) = target_text.split_at(target_text.len() / 2);
+        let expression = format!(
+            "ATTACH ('{}' || '{}') AS x",
+            head.replace('\'', "''"),
+            tail.replace('\'', "''")
+        );
+        let error = db_execute(&shell, &db, "app.db".into(), expression, None).unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+        let error = db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH (':mem' || 'ory:') AS x".into(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+
+        // VACUUM INTO a bound parameter is refused as well.
+        let error = db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "VACUUM INTO ?1".into(),
+            Some(vec![Value::String(target_text)]),
+        )
+        .unwrap_err();
+        assert!(error.contains("auth"), "{error}");
+
+        assert!(
+            !target.exists(),
+            "nothing may be written outside the data root"
+        );
+
+        close_cached(&db, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn reserved_and_dot_names_are_refused() {
+        let (dir, shell, db) = setup_with_timeout(Duration::from_secs(30));
+        for name in [
+            "CLAUDE.md",
+            "claude.md",
+            "CLAUDE.local.md",
+            "AGENTS.md",
+            "agent",
+            "Agent",
+            ".mcp.json",
+            ".env",
+            ".hidden.db",
+            "opencode.json",
+            "agent.",
+        ] {
+            let error = db_execute(&shell, &db, name.into(), "CREATE TABLE t (x)".into(), None)
+                .unwrap_err();
+            assert!(error.contains("invalid database name"), "{name}: {error}");
+            assert!(!dir.join(name).exists(), "{name} must not be created");
+        }
+        // Ordinary names, with or without an extension, still work.
+        db_execute(
+            &shell,
+            &db,
+            "notes".into(),
+            "CREATE TABLE t (x)".into(),
+            None,
+        )
+        .unwrap();
+        db_execute(
+            &shell,
+            &db,
+            "agent.db".into(),
+            "CREATE TABLE t (x)".into(),
+            None,
+        )
+        .unwrap();
+        close_cached(&db, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_out_of_the_data_root_are_refused() {
+        let (dir, shell, db) = setup_with_timeout(Duration::from_secs(30));
+        let outside = temp_dir();
+        // An existing database elsewhere, and a not-yet-existing target.
+        let existing = outside.join("victim.db");
+        rusqlite::Connection::open(&existing)
+            .unwrap()
+            .execute_batch("CREATE TABLE secret (x TEXT)")
+            .unwrap();
+        std::os::unix::fs::symlink(&existing, dir.join("link.db")).unwrap();
+        std::os::unix::fs::symlink(outside.join("new.db"), dir.join("dangling.db")).unwrap();
+
+        for name in ["link.db", "dangling.db"] {
+            let error = db_query(
+                &shell,
+                &db,
+                name.into(),
+                "SELECT name FROM sqlite_master".into(),
+                None,
+            )
+            .unwrap_err();
+            assert!(error.contains("escapes"), "{name}: {error}");
+        }
+        assert!(!outside.join("new.db").exists());
+
+        // A symlink that stays inside the data root is fine.
+        db_execute(
+            &shell,
+            &db,
+            "real.db".into(),
+            "CREATE TABLE t (x)".into(),
+            None,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(dir.join("real.db"), dir.join("alias.db")).unwrap();
+        db_query(
+            &shell,
+            &db,
+            "alias.db".into(),
+            "SELECT * FROM t".into(),
+            None,
+        )
+        .unwrap();
+
+        close_cached(&db, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn vacuum_works_under_the_attached_database_limit() {
+        let (dir, shell, db) = setup_with_timeout(Duration::from_secs(30));
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "CREATE TABLE t (id INTEGER)".into(),
+            None,
+        )
+        .unwrap();
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "INSERT INTO t VALUES (1), (2)".into(),
+            None,
+        )
+        .unwrap();
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "DELETE FROM t WHERE id = 1".into(),
+            None,
+        )
+        .unwrap();
+
+        // Repeated plain VACUUMs: the transient attach is released each time.
+        db_execute(&shell, &db, "app.db".into(), "VACUUM".into(), None).unwrap();
+        db_execute(&shell, &db, "app.db".into(), "VACUUM".into(), None).unwrap();
+
+        // One :memory: attach fits under the limit; a second does not.
+        db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH ':memory:' AS m1".into(),
+            None,
+        )
+        .unwrap();
+        let error = db_execute(
+            &shell,
+            &db,
+            "app.db".into(),
+            "ATTACH ':memory:' AS m2".into(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("too many attached"), "{error}");
+        db_execute(&shell, &db, "app.db".into(), "DETACH m1".into(), None).unwrap();
+        db_execute(&shell, &db, "app.db".into(), "VACUUM".into(), None).unwrap();
+
+        let rows = db_query(
+            &shell,
+            &db,
+            "app.db".into(),
+            "SELECT id FROM t".into(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.rows, vec![vec![Value::from(2)]]);
+
+        close_cached(&db, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

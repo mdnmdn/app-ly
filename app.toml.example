@@ -5,7 +5,24 @@ icon = "icon.png"
 name = "My App"
 contents = "contents"
 dataPath = "data"
-showDevMenu = true  # optional; default true in debug, false in release
+showDevMenu = true  # optional; default true in debug, false in release (the Rust side refuses devtools when off)
+# keychainPrefix = "app"  # optional; prefix for OS keychain keys. Default "app-ly"; an empty value fails config validation
+# contentSecurityPolicy = "default-src 'self' shell:"
+#                     # optional; Content-Security-Policy header for shell:// pages. Absent = built-in
+#                     # default (blocks remote scripts/styles/fonts, <base>, remote form posts and
+#                     # page-level remote network calls; keeps inline script working).
+#                     # "" or "off" sends none. Keep ipc: / http(s)://ipc.localhost in connect-src.
+# allowSiblingConfig = false  # optional; only read from a bundled app.toml. In release the bundled file wins
+#                     # over an app.toml next to the .app / executable unless this is true
+#                     # (see _docs/README.md "Config discovery")
+# popups = "browser"  # optional; main window's policy for target="_blank" / window.open:
+#                     # "window" (managed child window), "browser" (system browser), "deny". Default "browser"
+# maxWindows = 6      # optional; managed child windows open at once (openWindow, popups, WebDriver
+#                     # window/new, Window → New Window…). Default 6, at least 1. Main and agent
+#                     # chat windows don't count; at the limit openWindow rejects.
+# allowPopups = true  # optional; initial state of the View → Allow Popups checkbox. Default true.
+#                     # false = start with popups blocked: each target="_blank" / window.open asks
+#                     # the user first. Independent of `popups`; menu toggles are not persisted.
 
 # optional; on-device AI exposed to contents HTML as `shell.ai`.
 # Absent = every default below, with the feature on. Availability still
@@ -24,13 +41,94 @@ showDevMenu = true  # optional; default true in debug, false in release
 # Off by default. Absent [webdriver] table = endpoint off. Binds 127.0.0.1 by default.
 # CLI flags --webdriver, --webdriver-port, --webdriver-host, --webdriver-token and
 # --no-webdriver override this table. Anyone who can reach the port can run arbitrary
-# JavaScript in the app, so keep it on loopback or set a token.
+# JavaScript in the app, so keep it on loopback or set a token. Web pages are kept out
+# (non-loopback Origin or Host => 403, non-JSON body => 415); a non-loopback host
+# without a token refuses to start. Bodies are capped at 8 MiB (413), 32 in flight (503).
 # [webdriver]
 # enabled = true              # optional; default true when the table is present
 # host = "127.0.0.1"          # optional; default "127.0.0.1"
 # port = 4444                 # optional; default 4444
 # token = "s3cret"            # optional; shared secret — required as Authorization:
-#                             # Bearer <token> or X-Auth-Token header, else HTTP 401
+#                             # Bearer <token> or X-Auth-Token header, else HTTP 401.
+#                             # Prefer the APP_LY_WEBDRIVER_TOKEN env var (flag > env > config);
+#                             # a token on the command line shows in `ps`
+
+# optional; hosted agent harnesses exposed to contents HTML as `window.shell.agent`
+# (claude-code, claude-code-acp, codex, codex-acp, copilot, grok, opencode —
+# see the agent-manager crate). Absent [agent] table = agent hosting off.
+# [agent]
+# enabled = true              # optional; default true when the table is present
+# defaultModel = "sonnet"     # optional; default model for agent.start({ ... })
+# allowedHarnesses = ["claude"] # optional; absent = every entry below is allowed
+# isolate = "my-profile"      # optional; isol8 profile confining every harness run. A floor: JS cannot turn it off
+# allowJsHarnessConfig = false     # optional; default false. Let JS setupHarness set executable / env
+# allowJsIsolationOverride = false # optional; default false. Let JS start() turn off or change `isolate`
+# allowedPermissionModes = ["plan", "acceptEdits"]
+#                             # optional; absent = only attended modes (claude: default, acceptEdits,
+#                             # manual, plan; codex: read-only, workspace-write, restricted; grok:
+#                             # default, acceptEdits, plan). Others (bypassPermissions, dontAsk, auto,
+#                             # danger-full-access, unknown) are refused. Present = exactly these ids
+# toolTimeoutMs = 30000       # optional; default 30000. How long the shell waits for
+#                             # a JS tool handler before answering the agent with an error.
+# [[agent.harnesses]]
+# name = "claude"             # required; agent-manager harness id or alias
+# executable = "/usr/local/bin/claude"  # optional; override the binary path
+# env = { ANTHROPIC_MODEL = "..." }     # optional; merged over the inherited environment
+# nativeConfig = false       # optional; explicit value always wins. Unset = true only for claude/codex
+#                             # (real ~/.claude / ~/.codex, existing login answers) and only when the run
+#                             # is not isolated; isolated runs and other harnesses get an ephemeral config dir
+# [agent.security]            # optional; app-ly built-in tools served to hosted harnesses next to
+#                             # the app's shell.tools. Same keys as [mcp.security], but deny-most:
+#                             # absent table or unset key = off. Config only, page JS cannot change it
+# allowElementInteraction = false  # default false. Page + window tools (eval_window, query_elements,
+#                             # click_element, fill_element, get_window_body, navigate, open_window,
+#                             # list_windows, close_window; toggle_devtools also needs showDevMenu).
+#                             # FULL APP PRIVILEGE: eval_window runs with window.shell (shell.agent.*
+#                             # included) on main and app-opened windows, even for an isol8-isolated
+#                             # run; agent-* chat windows are never targetable. No token needed
+#                             # (in-process), but the in-process MCP server is unauthenticated (audit H5)
+# allowedCommands = []        # default none; names from [[allowedCommands]]
+# allowFetch = false          # default false; http_fetch (public http(s) only)
+# fetchAllowPrivate = false   # default false
+# allowClipboard = false      # default false
+# allowDatabase = false       # default false (unlike [mcp.security]); db_* inside dataPath
+#                             # Ignored here: requireAuth (in-process), allowAppTools (JS tools are
+#                             # always served), restrictFileAccess (always true). File tools
+#                             # (read_file, write_file, delete_file, list_files) are always on,
+#                             # confined to dataPath; they run in the app process, outside isol8
+
+# optional; MCP endpoint exposing this app to external agents (Claude Code,
+# Cursor, ...). Absent [mcp] table = endpoint off. Anyone who can reach the
+# port can drive the app. On loopback, web pages are kept out (a non-loopback
+# Origin or Host gets 403, a non-JSON Content-Type 415); set a token to keep
+# other local processes out too. A non-loopback host requires a token: without
+# one the endpoint refuses to start (the app keeps running).
+# [mcp]
+# enabled = true              # optional; default true when the table is present
+# host = "127.0.0.1"          # optional; default "127.0.0.1"; non-loopback needs token
+# port = 3000                 # optional; default 3000
+# token = "s3cret"             # optional; when set, /mcp and /info require Authorization: Bearer.
+#                             # APP_LY_MCP_TOKEN beats it, --mcp-token beats both (flag > env > config)
+# [mcp.security]
+# allowedCommands = ["git"]   # optional; commands external agents may run — names from `[[allowedCommands]]`. Absent or empty = none
+# restrictFileAccess = true   # optional; default true
+# allowElementInteraction = false  # optional; default false. Page tools: eval_window,
+#                             # query_elements, click_element, fill_element, get_window_body,
+#                             # navigate (GUI only; never served by headless --mcp-server).
+#                             # Equals full app privilege on main and app-opened windows;
+#                             # agent chat windows (agent-*) are never targetable.
+#                             # Needs a token: the endpoint refuses to start without one.
+#                             # Also gates open_window, list_windows, close_window and
+#                             # toggle_devtools (which also needs showDevMenu)
+# allowAppTools = false       # optional; default false. Serve tools/resources the app
+#                             # registers with shell.tools to external agents
+# allowFetch = false          # optional; default false. Serve http_fetch (http/https only;
+#                             # 10s connect / 60s total timeout, 10 MB response cap)
+# fetchAllowPrivate = false   # optional; default false. Let http_fetch reach loopback,
+#                             # private and link-local addresses (incl. via DNS/redirects)
+# allowClipboard = false      # optional; default false. Serve read_clipboard / write_clipboard
+# allowDatabase = true        # optional; default true. Serve db_query / db_execute / db_close
+# requireAuth = true          # optional; default false — a configured token already enforces auth; without a token, requireAuth denies everything
 
 # optional; string-only key/value map, exposed to contents HTML as `shell.settings`.
 # A `.env` file next to this app.toml (KEY=VALUE per line) is merged on top and
@@ -53,7 +151,7 @@ program = "echo"  # required; bare name resolved via PATH, or an absolute path
 name = "git"
 program = "git"
 args = ["^(status|log|diff)$", "^--oneline$"]  # optional; one pattern per argument index
-extraArgs = "^[\\w./-]+$"                      # optional; pattern for every arg beyond `args`
+extraArgs = "^[\\w.][\\w./-]*$"                # optional; every arg beyond `args`; must not allow a leading "-"
 maxArgs = 8                                    # optional; hard cap on argument count
 cwd = "repo"                                   # optional; relative to this file (absolute allowed)
 timeoutMs = 30000                              # optional; default when the JS caller passes none

@@ -32,11 +32,24 @@ image = { version = "0.25", default-features = false, features = ["png", "ico"] 
 rusqlite = { version = "0.32", features = ["bundled"] }
 open = "5"
 keyring = "4"
-tiny_http = "0.12"
 tungstenite = "0.24"
 regex = "1"
 base64 = "0.22"
 clipboard-rs = { version = "0.3", default-features = false }
+log = "0.4"
+
+# Agent hosting (Pattern 1): the lib-mode core of agent-manager — spec /
+# resolve / harness / provision plus the neutral io model with its ACP
+# projection, and the in-process MCP server that hosts the JS-registered
+# tool set for the harness. Front ends (cli/tui) and the PTY passthrough
+# stay off.
+agent-manager = { git = "https://github.com/mdnmdn/ubiq", rev = "936ba212f2f26fa46cf4cba35bc8d058bcd04615", default-features = false, features = ["inproc-mcp"] }
+
+anyhow = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+warp = "0.3"
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

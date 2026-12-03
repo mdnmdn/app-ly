@@ -3,6 +3,7 @@
 //! `app-ly ai "say hi"` runs the command and exits — no window. With no
 //! recognised command the desktop app starts as usual.
 
+use crate::agent::mcp_service::AppLyMcpService;
 use crate::ai::{AiOptions, AiSettings, AiState, ToolDispatch, ToolSpec};
 use crate::commands::{self, ShellState};
 use crate::config::{
@@ -13,6 +14,7 @@ use crate::db::{self, DbState};
 use crate::paths::resolve_paths;
 use crate::process::ProcessState;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +27,7 @@ With no command, the desktop app launches as usual.
 
 Commands:
   info                         Loaded app.toml, paths, AI availability
-  ai <prompt>                  On-device generate; [[allowedCommands]] are tools
+  ai <prompt>                  On-device generate; --tool NAME exposes a command
   db query <db> <sql>          SELECT → JSON
   db exec  <db> <sql>          INSERT/UPDATE/DELETE → JSON
   file read <name>
@@ -33,18 +35,30 @@ Commands:
   file delete <name>
   fetch <url>
   run [name] [args...]         Allowlisted program from this app.toml (no name → list)
+  agent                       Agent CLI gateway (MCP tools/resources)
   help
 
 Options:
   --config PATH                Same as the GUI flag
   --json                       Machine-readable output where it applies
+  --mcp-server [PORT]         Start MCP server only (no GUI), port defaults to 3000
+  --mcp-token TOKEN           Authentication token for MCP server (visible in ps;
+                              prefer the APP_LY_MCP_TOKEN environment variable)
 
 ai options:
+  --tool NAME                  Expose the [[allowedCommands]] entry NAME as a tool
+                               (repeatable; none by default)
   --stream                     Write tokens as they arrive
   --instructions TEXT
   --temperature N
   --max-tokens N
   --schema JSON                Structured output (generateObject)
+
+agent subcommands:
+  app-ly agent list-tools      List all available MCP tools
+  app-ly agent list-resources  List all available MCP resources
+  app-ly agent call-tool <name> [args]  Call a tool with JSON args
+  app-ly agent read-resource <uri>      Read a resource
 
 db / fetch options:
   --params JSON                Bind parameters as a JSON array (db)
@@ -61,6 +75,11 @@ Examples:
 enum Invocation {
     Gui,
     Cli(Cli),
+    McpServer {
+        config: Option<PathBuf>,
+        port: u16,
+        token: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,6 +100,8 @@ enum Command {
         temperature: Option<f64>,
         max_tokens: Option<u32>,
         schema: Option<String>,
+        /// `--tool NAME`: the `[[allowedCommands]]` entries exposed as tools.
+        tools: Vec<String>,
     },
     DbQuery {
         db: String,
@@ -111,12 +132,21 @@ enum Command {
         name: Option<String>,
         args: Vec<String>,
     },
+    AgentListTools,
+    AgentListResources,
+    AgentCallTool {
+        name: String,
+        args: Option<String>,
+    },
+    AgentReadResource {
+        uri: String,
+    },
 }
 
 fn is_cli_command(name: &str) -> bool {
     matches!(
         name,
-        "ai" | "db" | "file" | "fetch" | "run" | "info" | "help" | "-h" | "--help"
+        "ai" | "db" | "file" | "fetch" | "run" | "info" | "agent" | "help" | "-h" | "--help"
     )
 }
 
@@ -133,6 +163,8 @@ where
 
     let mut config = None;
     let mut json = false;
+    let mut mcp_server_port = None;
+    let mut mcp_server_token = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -146,6 +178,26 @@ where
             "--json" => {
                 json = true;
                 i += 1;
+            }
+            "--mcp-server" => {
+                // Check if there's a port number
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    mcp_server_port =
+                        Some(args[i + 1].parse::<u16>().map_err(|_| {
+                            "--mcp-server requires a valid port number".to_string()
+                        })?);
+                    i += 2;
+                } else {
+                    mcp_server_port = Some(3000); // Default port
+                    i += 1;
+                }
+            }
+            "--mcp-token" => {
+                let token = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--mcp-token requires a value".to_string())?;
+                mcp_server_token = Some(token.clone());
+                i += 2;
             }
             "--help" | "-h" => {
                 return Ok(Invocation::Cli(Cli {
@@ -163,10 +215,26 @@ where
     }
 
     if i >= args.len() {
+        // Check if we have MCP server flags without a command
+        if mcp_server_port.is_some() {
+            return Ok(Invocation::McpServer {
+                config,
+                port: mcp_server_port.unwrap_or(3000),
+                token: mcp_server_token,
+            });
+        }
         return Ok(Invocation::Gui);
     }
 
     if !is_cli_command(&args[i]) {
+        // Check if we have MCP server flags
+        if mcp_server_port.is_some() {
+            return Ok(Invocation::McpServer {
+                config,
+                port: mcp_server_port.unwrap_or(3000),
+                token: mcp_server_token,
+            });
+        }
         return Ok(Invocation::Gui);
     }
 
@@ -243,6 +311,7 @@ fn parse_command(
             };
             Ok(cli(Command::Run { name, args }))
         }
+        "agent" => parse_agent(rest, config, json),
         other => Err(format!("unknown command: {other}")),
     }
 }
@@ -257,12 +326,20 @@ fn parse_ai(
     let mut temperature = None;
     let mut max_tokens = None;
     let mut schema = None;
+    let mut tools = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--json" => {
                 json = true;
                 i += 1;
+            }
+            "--tool" => {
+                let name = take_flag_value(rest, &mut i, "--tool")?
+                    .ok_or_else(|| "--tool requires a command name".to_string())?;
+                if !tools.contains(&name) {
+                    tools.push(name);
+                }
             }
             "--stream" => {
                 stream = true;
@@ -326,6 +403,7 @@ fn parse_ai(
             temperature,
             max_tokens,
             schema,
+            tools,
         },
     }))
 }
@@ -469,6 +547,54 @@ fn parse_fetch(
     }))
 }
 
+fn parse_agent(rest: &[String], config: Option<PathBuf>, json: bool) -> Result<Invocation, String> {
+    let action = rest.first().map(String::as_str).ok_or_else(|| {
+        "agent requires a subcommand (list-tools, list-resources, call-tool, read-resource)"
+            .to_string()
+    })?;
+
+    match action {
+        "list-tools" => Ok(Invocation::Cli(Cli {
+            config,
+            json,
+            command: Command::AgentListTools,
+        })),
+        "list-resources" => Ok(Invocation::Cli(Cli {
+            config,
+            json,
+            command: Command::AgentListResources,
+        })),
+        "call-tool" => {
+            let name = rest
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "agent call-tool requires a tool name".to_string())?;
+            let args = if rest.len() > 2 {
+                Some(rest[2..].join(" "))
+            } else {
+                None
+            };
+            Ok(Invocation::Cli(Cli {
+                config,
+                json,
+                command: Command::AgentCallTool { name, args },
+            }))
+        }
+        "read-resource" => {
+            let uri = rest
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "agent read-resource requires a URI".to_string())?;
+            Ok(Invocation::Cli(Cli {
+                config,
+                json,
+                command: Command::AgentReadResource { uri },
+            }))
+        }
+        other => Err(format!("unknown agent subcommand: {other} (expected list-tools, list-resources, call-tool, read-resource)")),
+    }
+}
+
 fn read_stdin() -> Result<String, String> {
     let mut buf = String::new();
     io::stdin()
@@ -521,6 +647,42 @@ fn print_json(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The `[agent]` table as `info` shows it: harness names only. Harness
+/// `env` (API keys), executables and every token (`[mcp] token`,
+/// `[webdriver] token`) are never printed.
+fn agent_summary(config: &ShellConfig) -> Value {
+    match &config.agent {
+        Some(agent) if agent.enabled.unwrap_or(true) => json!({
+            "enabled": true,
+            "harnesses": agent.harnesses.clone().unwrap_or_default()
+                .iter().map(|h| h.name.clone()).collect::<Vec<_>>(),
+        }),
+        Some(_) => json!({ "enabled": false }),
+        None => Value::Null,
+    }
+}
+
+/// `info --json`: names and paths, no secrets (see `agent_summary`).
+fn info_json(ctx: &AppCtx, settings: &HashMap<String, String>, ai: &Value) -> Value {
+    let commands: Vec<&str> = ctx
+        .config
+        .allowed_commands
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    json!({
+        "name": ctx.config.name,
+        "config": ctx.config_path,
+        "configDir": ctx.config_dir,
+        "contentsDir": ctx.contents_dir,
+        "dataPath": ctx.data_root,
+        "settings": settings,
+        "allowedCommands": commands,
+        "ai": ai,
+        "agent": agent_summary(&ctx.config),
+    })
+}
+
 fn cmd_info(ctx: &AppCtx, json: bool) -> Result<(), String> {
     let settings = load_settings(&ctx.config, &ctx.config_dir);
     let ai = AiState::new(AiSettings::from_config(ctx.config.ai.as_ref()));
@@ -531,18 +693,11 @@ fn cmd_info(ctx: &AppCtx, json: bool) -> Result<(), String> {
         .iter()
         .map(|entry| entry.name.clone())
         .collect();
+    let agent = agent_summary(&ctx.config);
 
     if json {
-        return print_json(&json!({
-            "name": ctx.config.name,
-            "config": ctx.config_path,
-            "configDir": ctx.config_dir,
-            "contentsDir": ctx.contents_dir,
-            "dataPath": ctx.data_root,
-            "settings": settings,
-            "allowedCommands": commands,
-            "ai": info,
-        }));
+        let ai = serde_json::to_value(&info).map_err(|e| format!("encode ai info: {e}"))?;
+        return print_json(&info_json(ctx, &settings, &ai));
     }
 
     println!("name            {}", ctx.config.name);
@@ -554,6 +709,29 @@ fn cmd_info(ctx: &AppCtx, json: bool) -> Result<(), String> {
         println!("allowedCommands  (none)");
     } else {
         println!("allowedCommands  {}", commands.join(", "));
+    }
+    match agent {
+        Value::Null => println!("agent           (no [agent] table)"),
+        enabled if enabled["enabled"].as_bool() == Some(true) => {
+            let harnesses: Vec<String> = enabled["harnesses"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if harnesses.is_empty() {
+                println!("agent           enabled — harnesses (none configured)");
+            } else {
+                println!(
+                    "agent           enabled — harnesses {}",
+                    harnesses.join(", ")
+                );
+            }
+        }
+        _ => println!("agent           disabled"),
     }
     match (info.available, info.reason, info.detail) {
         (true, _, _) => {
@@ -625,8 +803,18 @@ fn tool_args(arguments: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// Most tool calls one `app-ly ai` run may make; later calls get an error.
+const MAX_AI_TOOL_CALLS: usize = 16;
+
 fn command_dispatch(processes: Arc<ProcessState>) -> ToolDispatch {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     Arc::new(move |name: &str, arguments: Value| {
+        let made = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if made >= MAX_AI_TOOL_CALLS {
+            return json!({
+                "error": format!("tool call limit reached ({MAX_AI_TOOL_CALLS} per run); answer without more tool calls")
+            });
+        }
         let args = match tool_args(&arguments) {
             Ok(args) => args,
             Err(error) => return json!({ "error": error }),
@@ -643,20 +831,65 @@ fn command_dispatch(processes: Arc<ProcessState>) -> ToolDispatch {
     })
 }
 
-fn cli_ai_bridge(ctx: &AppCtx) -> (Vec<ToolSpec>, Option<ToolDispatch>) {
-    if ctx.config.allowed_commands.is_empty() {
-        return (Vec::new(), None);
-    }
-    let processes = Arc::new(ProcessState::new(
-        ctx.config.allowed_commands.clone(),
-        ctx.config_dir.clone(),
-    ));
-    (
-        command_tools(&ctx.config.allowed_commands),
-        Some(command_dispatch(processes)),
-    )
+/// Whether an entry accepts any arguments (no `args` and no `extraArgs`).
+fn has_unrestricted_args(entry: &CommandEntry) -> bool {
+    entry.args.is_none() && entry.extra_args.is_none()
 }
 
+/// The `[[allowedCommands]]` entries named by `--tool`, in order. Unknown
+/// names are an error. Nothing is exposed unless named: a prompt carrying
+/// untrusted text (`curl … | app-ly ai -`) could otherwise run any
+/// allowlisted program. An entry with unrestricted arguments is exposed
+/// only because `--tool` named it, and `warn` hears about it.
+fn selected_tools(
+    commands: &[CommandEntry],
+    names: &[String],
+    mut warn: impl FnMut(String),
+) -> Result<Vec<CommandEntry>, String> {
+    names
+        .iter()
+        .map(|name| {
+            let entry = commands
+                .iter()
+                .find(|entry| &entry.name == name)
+                .ok_or_else(|| {
+                    let known: Vec<&str> = commands.iter().map(|e| e.name.as_str()).collect();
+                    if known.is_empty() {
+                        format!("--tool {name}: this app.toml has no [[allowedCommands]]")
+                    } else {
+                        format!(
+                            "--tool {name}: no such [[allowedCommands]] entry (allowed: {})",
+                            known.join(", ")
+                        )
+                    }
+                })?;
+            if has_unrestricted_args(entry) {
+                warn(format!(
+                    "warning: --tool {name} has unrestricted arguments (no args/extraArgs in app.toml); the model may pass it anything"
+                ));
+            }
+            Ok(entry.clone())
+        })
+        .collect()
+}
+
+fn cli_ai_bridge(
+    ctx: &AppCtx,
+    names: &[String],
+) -> Result<(Vec<ToolSpec>, Option<ToolDispatch>), String> {
+    let entries = selected_tools(&ctx.config.allowed_commands, names, |line| {
+        eprintln!("{line}")
+    })?;
+    if entries.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    // The process state holds the selected entries only, so a model that
+    // names another command gets "no allowed command" back.
+    let processes = Arc::new(ProcessState::new(entries.clone(), ctx.config_dir.clone()));
+    Ok((command_tools(&entries), Some(command_dispatch(processes))))
+}
+
+#[allow(clippy::too_many_arguments)] // one flag per CLI argument, mirroring `app-ly ai --help`
 fn cmd_ai(
     ctx: &AppCtx,
     prompt: String,
@@ -665,6 +898,7 @@ fn cmd_ai(
     temperature: Option<f64>,
     max_tokens: Option<u32>,
     schema: Option<String>,
+    tool_names: Vec<String>,
     json: bool,
 ) -> Result<(), String> {
     let prompt = if prompt.is_empty() || prompt == "-" {
@@ -678,7 +912,7 @@ fn cmd_ai(
     };
 
     let ai = AiState::new(AiSettings::from_config(ctx.config.ai.as_ref()));
-    let (tools, dispatch) = cli_ai_bridge(ctx);
+    let (tools, dispatch) = cli_ai_bridge(ctx, &tool_names)?;
     let options = AiOptions {
         instructions,
         temperature,
@@ -828,6 +1062,215 @@ fn cmd_fetch(
     }
 }
 
+/// The CLI gateway's validator: the deny-most default (no commands, no page,
+/// fetch or clipboard tools, files in the data root), narrowed further by
+/// `[mcp.security]` so it is never more permissive than the config.
+fn gateway_security(ctx: &AppCtx) -> crate::agent::security::SecurityValidator {
+    let config = ctx.config.mcp.as_ref().and_then(|m| m.security.clone());
+    crate::agent::security::default_security_validator(ctx.data_root.clone()).narrowed_by(&config)
+}
+
+fn cmd_agent_list_tools(ctx: &AppCtx, json: bool) -> Result<(), String> {
+    use crate::agent::mcp::McpService;
+
+    let security = gateway_security(ctx);
+    let service = AppLyMcpService::new(
+        security,
+        ctx.data_root.clone(),
+        ctx.contents_dir.clone(),
+        ctx.config.allowed_commands.clone(),
+    );
+    let tools = service.tools();
+
+    if json {
+        let tools_json: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema,
+                })
+            })
+            .collect();
+        print_json(&json!(tools_json))?;
+    } else {
+        println!("Available MCP tools:");
+        for tool in tools {
+            println!(
+                "  {} - {}",
+                tool.name,
+                tool.description.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_agent_list_resources(ctx: &AppCtx, json: bool) -> Result<(), String> {
+    use crate::agent::mcp::McpService;
+
+    let security = gateway_security(ctx);
+    let service = AppLyMcpService::new(
+        security,
+        ctx.data_root.clone(),
+        ctx.contents_dir.clone(),
+        ctx.config.allowed_commands.clone(),
+    );
+    let resources = service.resources();
+
+    if json {
+        let resources_json: Vec<_> = resources
+            .iter()
+            .map(|resource| {
+                json!({
+                    "uri": resource.uri,
+                    "name": resource.name,
+                    "description": resource.description,
+                    "mimeType": resource.mime_type,
+                })
+            })
+            .collect();
+        print_json(&json!(resources_json))?;
+    } else {
+        println!("Available MCP resources:");
+        for resource in resources {
+            println!(
+                "  {} - {}",
+                resource.uri,
+                resource.description.as_deref().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_agent_call_tool(
+    ctx: &AppCtx,
+    name: String,
+    args_str: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    use crate::agent::mcp::McpService;
+    use std::collections::HashMap;
+
+    let security = gateway_security(ctx);
+    let service = AppLyMcpService::new(
+        security,
+        ctx.data_root.clone(),
+        ctx.contents_dir.clone(),
+        ctx.config.allowed_commands.clone(),
+    );
+
+    // Parse arguments
+    let args: HashMap<String, Value> = if let Some(args_str) = args_str {
+        serde_json::from_str(&args_str).map_err(|e| format!("Invalid JSON arguments: {}", e))?
+    } else {
+        HashMap::new()
+    };
+
+    // Call the tool using the trait
+    let result = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("Failed to create tokio runtime: {}", e))?
+        .block_on(async { McpService::call_tool(&service, &name, args).await });
+
+    match result {
+        Ok(response) => {
+            let failed = response.is_error.unwrap_or(false);
+            if json {
+                print_json(&json!({
+                    "content": response.data(),
+                    "isError": response.is_error,
+                }))?;
+            } else {
+                match response.data() {
+                    Value::String(text) => println!("{}", text),
+                    data => {
+                        let text = serde_json::to_string_pretty(&data)
+                            .map_err(|e| format!("Failed to serialize data: {}", e))?;
+                        println!("{}", text);
+                    }
+                }
+            }
+            if failed {
+                // The tool ran and failed in-band: the message is already
+                // printed above, the exit code says it failed.
+                return Err(format!("tool {name} failed"));
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if json {
+                print_json(&json!({
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "data": error.data,
+                    }
+                }))?;
+            } else {
+                eprintln!("Error: {} (code: {})", error.message, error.code);
+            }
+            Err(error.message)
+        }
+    }
+}
+
+fn cmd_agent_read_resource(ctx: &AppCtx, uri: String, json: bool) -> Result<(), String> {
+    use crate::agent::mcp::McpService;
+
+    let security = gateway_security(ctx);
+    let service = AppLyMcpService::new(
+        security,
+        ctx.data_root.clone(),
+        ctx.contents_dir.clone(),
+        ctx.config.allowed_commands.clone(),
+    );
+
+    // Read the resource using the trait
+    let result = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("Failed to create tokio runtime: {}", e))?
+        .block_on(async { McpService::read_resource(&service, &uri).await });
+
+    match result {
+        Ok(response) => {
+            if json {
+                let contents_json: Vec<_> = response
+                    .contents
+                    .iter()
+                    .map(|content| {
+                        json!({
+                            "uri": content.uri,
+                            "mimeType": content.mime_type,
+                            "text": content.text,
+                        })
+                    })
+                    .collect();
+                print_json(&json!(contents_json))?;
+            } else {
+                for content in response.contents {
+                    println!("{}", content.text);
+                }
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if json {
+                print_json(&json!({
+                    "error": {
+                        "code": error.code,
+                        "message": error.message,
+                        "data": error.data,
+                    }
+                }))?;
+            } else {
+                eprintln!("Error: {} (code: {})", error.message, error.code);
+            }
+            Err(error.message)
+        }
+    }
+}
+
 fn cmd_run(
     ctx: &AppCtx,
     name: Option<String>,
@@ -889,6 +1332,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
             temperature,
             max_tokens,
             schema,
+            tools,
         } => {
             let ctx = load_ctx(cli.config.as_deref())?;
             cmd_ai(
@@ -899,6 +1343,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 temperature,
                 max_tokens,
                 schema,
+                tools,
                 cli.json,
             )?;
             Ok(0)
@@ -929,6 +1374,26 @@ fn execute(cli: Cli) -> Result<i32, String> {
             let ctx = load_ctx(cli.config.as_deref())?;
             cmd_run(&ctx, name, args, cli.json)
         }
+        Command::AgentListTools => {
+            let ctx = load_ctx(cli.config.as_deref())?;
+            cmd_agent_list_tools(&ctx, cli.json)?;
+            Ok(0)
+        }
+        Command::AgentListResources => {
+            let ctx = load_ctx(cli.config.as_deref())?;
+            cmd_agent_list_resources(&ctx, cli.json)?;
+            Ok(0)
+        }
+        Command::AgentCallTool { name, args } => {
+            let ctx = load_ctx(cli.config.as_deref())?;
+            cmd_agent_call_tool(&ctx, name, args, cli.json)?;
+            Ok(0)
+        }
+        Command::AgentReadResource { uri } => {
+            let ctx = load_ctx(cli.config.as_deref())?;
+            cmd_agent_read_resource(&ctx, uri, cli.json)?;
+            Ok(0)
+        }
     }
 }
 
@@ -948,6 +1413,80 @@ fn attach_parent_console() {
             }
         }
     }
+}
+
+fn run_mcp_server(
+    config_override: Option<&Path>,
+    port: u16,
+    token: Option<&str>,
+) -> Result<(), String> {
+    use crate::agent::mcp_server::McpServer;
+    use crate::agent::security::SecurityValidator;
+    use std::net::SocketAddr;
+
+    // Load configuration
+    let discovery = match discover_config_headless(config_override) {
+        Ok(discovery) => discovery,
+        Err(DiscoverError::Missing(searched)) => {
+            return Err(missing_config_message(&searched));
+        }
+        Err(DiscoverError::Failed(message)) => return Err(message),
+    };
+
+    let resolved = resolve_paths(&discovery.config, &discovery.config_dir)?;
+
+    // Security from the [mcp.security] table. Token precedence:
+    // --mcp-token, then APP_LY_MCP_TOKEN, then the table's `token`.
+    let mcp_security = discovery
+        .config
+        .mcp
+        .as_ref()
+        .and_then(|m| m.security.clone());
+    let token = crate::agent::mcp_server::resolve_token(
+        token,
+        discovery
+            .config
+            .mcp
+            .as_ref()
+            .and_then(|m| m.token.as_deref()),
+    );
+    let security = SecurityValidator::from_mcp_config(
+        &mcp_security,
+        discovery.config.allowed_commands.clone(),
+        resolved.data_root.clone(),
+        token,
+    );
+
+    // Create MCP service
+    let service = AppLyMcpService::new(
+        security.clone(),
+        resolved.data_root.clone(),
+        resolved.contents_dir.clone(),
+        discovery.config.allowed_commands.clone(),
+    )
+    .with_config_dir(discovery.config_dir.clone())
+    .with_dev_menu(crate::config::effective_show_dev_menu(&discovery.config));
+
+    // Create and start MCP server. Headless always binds loopback on the
+    // CLI port: the `[mcp]` table's host/port/enabled are GUI settings.
+    // `start` would refuse a non-loopback bind without a token anyway.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut mcp_server = McpServer::new(std::sync::Arc::new(service), security).with_addr(addr);
+
+    // Start the server
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| format!("Failed to create tokio runtime: {}", e))?;
+
+    rt.block_on(async {
+        mcp_server
+            .start()
+            .map_err(|e| format!("Failed to start MCP server: {}", e))?;
+
+        // Keep the server running until CTRL+C.
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("Failed to install CTRL+C handler: {}", e))
+    })
 }
 
 /// `Some(code)` means this process was a CLI invocation and should exit.
@@ -970,13 +1509,40 @@ pub fn maybe_run() -> Option<i32> {
         Invocation::Cli(cli) => {
             #[cfg(windows)]
             attach_parent_console();
-            match execute(cli) {
-                Ok(code) => Some(code),
+            // Children share the terminal's process group so Ctrl+C reaches
+            // them too.
+            crate::process::share_caller_process_group();
+            let code = match execute(cli) {
+                Ok(code) => code,
                 Err(message) => {
                     eprintln!("{message}");
-                    Some(1)
+                    1
                 }
-            }
+            };
+            crate::process::kill_all();
+            crate::transfer::cleanup_clipboard_staging();
+            Some(code)
+        }
+        Invocation::McpServer {
+            config,
+            port,
+            token,
+        } => {
+            #[cfg(windows)]
+            attach_parent_console();
+            crate::process::share_caller_process_group();
+            let code = match run_mcp_server(config.as_deref(), port, token.as_deref()) {
+                // Serves until Ctrl+C, then exits: `None` would go on to
+                // launch the desktop app.
+                Ok(()) => 0,
+                Err(message) => {
+                    eprintln!("Failed to start MCP server: {message}");
+                    1
+                }
+            };
+            crate::process::kill_all();
+            crate::transfer::cleanup_clipboard_staging();
+            Some(code)
         }
     }
 }
@@ -1048,7 +1614,9 @@ mod tests {
                 temperature,
                 max_tokens,
                 schema,
+                tools,
             } => {
+                assert!(tools.is_empty(), "no tools unless --tool names them");
                 assert_eq!(prompt, "say hi");
                 assert!(!stream);
                 assert_eq!(instructions.as_deref(), Some("be brief"));
@@ -1213,6 +1781,137 @@ program = "echo"
             "unexpected tool error: {denied}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn cli_test_dir(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "app-ly-cli-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    #[test]
+    fn ai_tools_are_opt_in_and_repeatable() {
+        let Invocation::Cli(cli) = parse_line("ai --tool echo --tool git --tool echo say hi")
+        else {
+            panic!("expected cli");
+        };
+        match cli.command {
+            Command::Ai { prompt, tools, .. } => {
+                assert_eq!(prompt, "say hi");
+                assert_eq!(tools, vec!["echo", "git"]);
+            }
+            other => panic!("expected ai, got {other:?}"),
+        }
+        assert!(parse_line_err("ai --tool").contains("--tool"));
+    }
+
+    fn parse_line_err(line: &str) -> String {
+        parse(line.split_whitespace()).unwrap_err()
+    }
+
+    fn command(name: &str, args: Option<&[&str]>, extra: Option<&str>) -> CommandEntry {
+        CommandEntry {
+            name: name.into(),
+            program: name.into(),
+            args: args.map(|list| list.iter().map(|a| a.to_string()).collect()),
+            extra_args: extra.map(str::to_string),
+            max_args: None,
+            cwd: None,
+            timeout_ms: None,
+            env: None,
+        }
+    }
+
+    #[test]
+    fn selected_tools_expose_only_named_entries_and_warn_on_unrestricted() {
+        let commands = vec![
+            command("git", Some(&["^status$"]), None),
+            command("ls", None, Some("^[\\w.-]+$")),
+            command("sh", None, None),
+        ];
+        let mut warnings = Vec::new();
+
+        // Nothing named, nothing exposed — not even the restricted entries.
+        let none = selected_tools(&commands, &[], |w| warnings.push(w)).unwrap();
+        assert!(none.is_empty());
+
+        let picked = selected_tools(&commands, &["ls".into(), "git".into()], |w| {
+            warnings.push(w)
+        })
+        .unwrap();
+        let names: Vec<&str> = picked.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["ls", "git"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // An unrestricted entry comes only when named, with a warning.
+        let picked = selected_tools(&commands, &["sh".into()], |w| warnings.push(w)).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("unrestricted"), "{warnings:?}");
+
+        let error = selected_tools(&commands, &["rm".into()], |_| {}).unwrap_err();
+        assert!(error.contains("rm") && error.contains("git"), "{error}");
+        let error = selected_tools(&[], &["rm".into()], |_| {}).unwrap_err();
+        assert!(error.contains("no [[allowedCommands]]"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ai_tool_calls_are_capped_per_run() {
+        let processes = Arc::new(ProcessState::new(
+            vec![command("echo", None, None)],
+            std::env::temp_dir(),
+        ));
+        let dispatch = command_dispatch(processes);
+        for _ in 0..MAX_AI_TOOL_CALLS {
+            let value = dispatch("echo", json!({ "args": ["ok"] }));
+            assert_eq!(value["stdout"].as_str().unwrap().trim(), "ok");
+        }
+        let refused = dispatch("echo", json!({ "args": ["ok"] }));
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("limit")),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn info_never_prints_harness_env_or_tokens() {
+        let dir = cli_test_dir("info");
+        let toml_path = write_cli_app(
+            &dir,
+            r#"
+[webdriver]
+token = "wd-secret-token"
+
+[mcp]
+token = "mcp-secret-token"
+
+[agent]
+
+[[agent.harnesses]]
+name = "claude"
+executable = "/opt/secret-bin/claude"
+env = { ANTHROPIC_API_KEY = "sk-secret-key" }
+"#,
+        );
+        let ctx = load_ctx(Some(&toml_path)).expect("load_ctx");
+        let settings = load_settings(&ctx.config, &ctx.config_dir);
+        let text = info_json(&ctx, &settings, &Value::Null).to_string();
+        for secret in [
+            "wd-secret-token",
+            "mcp-secret-token",
+            "sk-secret-key",
+            "ANTHROPIC_API_KEY",
+            "secret-bin",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(text.contains("claude"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

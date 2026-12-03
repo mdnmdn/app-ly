@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agent Chat · Storyboard</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body class="sb">
+<header class="sb-top" data-od-id="storyboard-top">
+  <span class="brand">Agent Chat · Storyboard</span>
+  <a href="chat.html">Open chat</a>
+  <div class="sb-theme">
+    <button class="icon-btn" id="themeBtn" aria-label="Theme" aria-haspopup="true" aria-expanded="false" aria-controls="themePop" title="Theme"><svg class="ic"><use href="#i-palette"/></svg></button>
+    <div class="theme-pop" id="themePop" hidden></div>
+  </div>
+</header>
+
+<div class="sb-layout">
+  <nav class="sb-nav" id="sbNav" aria-label="Components"></nav>
+  <main class="sb-main" id="sbMain"></main>
+</div>
+
+<script src="lib.js"></script>
+<script>
+/* Storyboard: every component rendered through the same lib.js functions chat.html uses. */
+const { $, icon, esc, tpl } = AC;
+const HARNESS = {
+  opencode: { label: 'opencode', mark: 'OC', models: ['opencode/big-pickle', 'openai/gpt-5'] },
+  claude:   { label: 'Claude Code', mark: 'CC', models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'] },
+  codex:    { label: 'Codex', mark: 'CX', models: ['gpt-5-codex', 'gpt-5'] },
+  gemini:   { label: 'Gemini CLI', mark: 'GM', models: ['gemini-2.5-pro'] },
+};
+const now = Date.now();
+const S = (o = {}) => Object.assign({ id: 'x', title: 'Token rings in status bar', harness: 'claude', model: 'claude-sonnet-5-5', effort: 'high', isolated: true, live: true, updated: now - 4 * 60e3 }, o);
+const usage = (ctx, o = {}) => Object.assign({ input: 812400, output: 96300, cacheRead: 3910000, cacheWrite: 214000, ctx, ctxMax: 200000 }, o);
+
+const card = (label, body, cls = '', note = '') => `<div class="sb-card"><div class="sb-label"><span>${label}</span>${note ? `<span>${note}</span>` : ''}</div><div class="sb-body ${cls}">${body}</div></div>`;
+const section = (id, title, desc, cards, wide) => ({ id, title, html: `<section class="sb-section" id="${id}" data-od-id="sb-${id}"><h2>${title}</h2><p>${desc}</p><div class="sb-grid ${wide ? 'wide' : ''}">${cards.join('')}</div></section>` });
+const items = list => `<div class="thread-inner" style="padding:0;max-width:none">${list.map(AC.renderItem).join('')}</div>`;
+const composer = ({ busy = false, draft = '', queue = [], files = [], editQ = null, editVal = '' } = {}) => {
+  const el = document.createElement('div'); el.innerHTML = tpl.composer(false);
+  const r = k => el.querySelector(`[data-role="${k}"]`);
+  r('input').textContent = draft;
+  r('attach').innerHTML = files.map(AC.fileChip).join('');
+  r('queue').innerHTML = tpl.queue(queue, busy, editQ, editVal);
+  r('hint').textContent = `${busy ? '↵ queue' : '↵ send'} · ⇧↵ newline · ↑↓ history`;
+  const send = r('sendBtn'); send.innerHTML = icon(busy ? 'stop' : 'send'); send.setAttribute('aria-label', busy ? 'Stop current turn' : 'Send');
+  send.classList.toggle('btn-primary', !busy); send.classList.toggle('btn-secondary', busy); send.disabled = !busy && !draft && !files.length;
+  r('queueBtn').hidden = !busy; r('queueBtn').disabled = !draft;
+  return el.innerHTML;
+};
+const swatch = (v, note) => `<div class="sb-swatch"><i style="background:var(${v})"></i><span>${v}<code>${note}</code></span></div>`;
+const diff = ['@@ -14,6 +14,9 @@', '   return (', '-      <span>context {contextTokens}</span>', '+      <span className="usage">', '+        <TokenRing value={contextTokens} max={contextMax} />', '+      </span>'];
+
+const sections = [
+  section('foundations', 'Foundations', 'Theme tokens, status colors and type. Switch the theme or accent from the palette button at the top right — every component below follows.', [
+    card('Surface tokens', ['--bg|page background', '--surface|cards, composer, header', '--fg|primary text', '--muted|secondary text', '--border|hairlines'].map(x => swatch(...x.split('|'))).join('')),
+    card('Accent + status', ['--accent|primary action, total ring', '--ok|idle, done, added lines', '--warn|permission, amber context', '--err|errors, removed lines', '--tool|running tool / editing', '--think|thinking'].map(x => swatch(...x.split('|'))).join('')),
+    card('Type', `<div class="sb-type md"><h1>Display · Session title</h1><p>Body text for messages and descriptions, set in the system sans.</p><p><code>mono · paths, tokens, commands</code></p><p class="num" style="color:var(--muted)">TABULAR 812,400 · 61.0k</p></div>`),
+  ]),
+  section('buttons', 'Buttons', 'One primary per group. Secondary and ghost for everything else; danger only inside the delete confirmation.', [
+    card('Variants', `<button class="btn btn-primary">Primary</button><button class="btn btn-secondary">Secondary</button><button class="btn btn-ghost">Ghost</button><button class="btn btn-danger">Danger</button><button class="btn btn-primary" disabled>Disabled</button>`, 'row'),
+    card('Icon buttons', `<button class="icon-btn" aria-label="Attach">${icon('clip')}</button><button class="icon-btn" aria-label="Expand">${icon('expand')}</button><button class="icon-btn" aria-label="More">${icon('dots')}</button><button class="icon-btn" aria-label="Theme">${icon('palette')}</button><button class="icon-btn" disabled aria-label="Disabled">${icon('power')}</button>`, 'row'),
+    card('Composer actions', `<button class="btn btn-primary send" aria-label="Send">${icon('send')}</button><button class="btn btn-secondary send" aria-label="Stop">${icon('stop')}</button><button class="btn btn-secondary queue-btn">${icon('queue')}<span>Queue</span></button><button class="btn btn-secondary">${icon('plus')}New session<kbd>⌘N</kbd></button>`, 'row'),
+  ]),
+  section('status', 'Agent status', 'Single indicator, left of the session title. Spins while working, pulses while waiting for permission. Label and detail live in the tooltip only.', [
+    card('All phases', Object.keys(AC.PHASE).map(p => `<div class="sb-phase"><span data-sb-status="${p}"></span>${AC.PHASE[p][0]}<code>${p}</code></div>`).join('')),
+    card('Tooltip', `<div class="sb-static" style="padding-bottom:4px"><span data-sb-status="tool" data-detail="read · src/App.tsx"></span></div>`, 'sb-static', 'hover / focus'),
+  ]),
+  section('usage', 'Token usage', 'Two rings only — total split input/output, and context fill. Context turns amber past 80% and red past 95%. Numbers live in the popup.', [
+    card('Context 30%', `<div class="usage">${AC.usageHtml(usage(61000))}</div>`, 'row'),
+    card('Context 84% · warn', `<div class="usage">${AC.usageHtml(usage(168000))}</div>`, 'row'),
+    card('Context 97% · critical', `<div class="usage">${AC.usageHtml(usage(194000))}</div>`, 'row'),
+    card('Popup', `<div class="usage sb-static">${AC.usageHtml(usage(168000)).replace('<button', '<button hidden')}</div>`, '', 'hover / focus'),
+  ]),
+  section('sessions', 'Session list', 'Grouped by live / offline, newest first. Each row: harness mark, title, model · effort, relative time.', [
+    card('List', `<nav class="sessions" style="padding:0"><div class="group-label">Active</div>${AC.sessionRow(S({ id: 'a' }), HARNESS.claude, true)}${AC.sessionRow(S({ id: 'b', title: 'Fix xterm resize on panel drag', harness: 'codex', model: 'gpt-5-codex', updated: now - 52 * 60e3 }), HARNESS.codex)}<div class="group-label">Recent</div>${AC.sessionRow(S({ id: 'c', title: 'Read project docs', harness: 'opencode', model: 'opencode/big-pickle', effort: 'medium', live: false, updated: now - 26 * 3600e3 }), HARNESS.opencode)}</nav>`, 'tinted'),
+    card('Search + empty result', `<label class="search"><svg class="ic"><use href="#i-search"/></svg><input value="kubernetes" aria-label="Search sessions"></label><div class="empty-search">No sessions match “kubernetes”.</div>`, 'tinted'),
+  ]),
+  section('header', 'Session header', 'Status · title · compact meta (harness / model · effort · lock when isolated) · rings · ⋮ menu.', [
+    card('Header', `<div class="sb-frame"><header class="head"><div class="head-title"><div class="title-row"><span data-sb-status="thinking"></span><h1>Token rings in status bar</h1></div><div class="meta-line">${AC.metaHtml(S(), HARNESS.claude)}</div></div><div class="usage">${AC.usageHtml(usage(61000))}</div><div class="head-actions" data-sb-menu>${tpl.sessionMenu()}</div></header></div>`, 'flush'),
+  ], true),
+  section('messages', 'Messages', 'User bubbles right-aligned; assistant replies full-width markdown. System lines divide session events.', [
+    card('User', items([{ t: 'user', md: 'The status bar shows `context 31681 / 200000` as plain text. Replace it with **two rings**.' }, { t: 'user', md: 'Use this screenshot as reference', files: [{ name: 'status-bar.png', size: 48200 }, { name: 'trace.log', size: 251000 }] }, { t: 'user', md: 'Also keep the tooltip accessible', steer: true }])),
+    card('Assistant · markdown', items([{ t: 'asst', md: '### Done\n\nThe status bar now renders two rings:\n\n- **Total** — cumulative tokens\n- **Context** — `used / window`\n\n```tsx\n<TokenRing value={ctx} max={window} />\n```\n\n| File | Change |\n|---|---|\n| `TokenRing.tsx` | new · 38 lines |\n\n> Typecheck passes.' }])),
+    card('System line', items([{ t: 'sys', text: 'Session started · Claude Code · isolated' }, { t: 'sys', text: 'Turn cancelled' }])),
+  ]),
+  section('thinking', 'Thinking', 'Collapsed to one muted line with a preview; expands to the full reasoning. Shimmers while running.', [
+    card('Done', items([{ t: 'think', secs: 4, md: 'Need to find where usage events land. Grep for `contextTokens` first, then read StatusBar.' }])),
+    card('Running', items([{ t: 'think', st: 'run', secs: 0, md: 'Reading the request…' }])),
+  ]),
+  section('tools', 'Tool calls', 'Consecutive calls group into one expandable row; each call expands to input/output or a diff.', [
+    card('Completed · expanded', items([{ t: 'tools', ms: 6120, open: true, calls: [
+      { k: 'grep', target: 'contextTokens  src/', note: '3 matches', input: 'rg -n "contextTokens" src/', output: 'src/store/session.ts:42: contextTokens: number' },
+      { k: 'edit', target: 'src/components/StatusBar.tsx', add: 3, del: 1, diff, open: true },
+      { k: 'bash', target: 'pnpm tsc --noEmit', note: 'exit 0', input: 'pnpm tsc --noEmit', output: '✓ no type errors (2.9s)' }] }])),
+    card('Running', items([{ t: 'tools', ms: 0, calls: [{ k: 'read', target: 'src/App.tsx', note: '58 lines', input: 'src/App.tsx', output: '' }, { k: 'grep', st: 'run', target: 'TODO  src/', input: 'rg -n "TODO" src/' }] }])),
+    card('Awaiting permission', items([{ t: 'tools', ms: 0, calls: [{ k: 'bash', st: 'wait', target: 'pnpm vitest run', input: 'pnpm vitest run' }] }])),
+    card('Error · denied', items([{ t: 'tools', ms: 1300, calls: [{ k: 'bash', st: 'err', target: 'rm -rf dist', note: 'denied', input: 'rm -rf dist', output: 'Permission denied by user' }] }])),
+  ]),
+  section('permission', 'Permission request', 'Blocks the turn until answered. After a decision it collapses to a one-line receipt.', [
+    card('Pending', items([{ t: 'perm', st: 'pending', tool: 'bash', cmd: 'pnpm vitest run src/components/AgentTerminal.test.tsx', reason: 'Codex wants to run a shell command on your machine.' }])),
+    card('Resolved', items(['allow', 'always', 'deny', 'cancel'].map(st => ({ t: 'perm', st, tool: 'bash', cmd: 'pnpm tsc --noEmit' })))),
+  ]),
+  section('attachments', 'Attachments', 'Chips above the textarea; yellow past 200 KB, red past 350 KB.', [
+    card('Sizes', [{ name: 'notes.md', size: 4200 }, { name: 'trace.log', size: 251000 }, { name: 'dump.json', size: 812000 }].map((f, i) => AC.fileChip(f, i)).join(''), 'row'),
+    card('Drop zone', `<div class="sb-static">${tpl.dropZone()}</div>`, 'flush'),
+  ]),
+  section('composer', 'Composer', 'Expandable textarea with attach, expand, queue and send/stop. While the agent works, Enter queues instead of sending.', [
+    card('Idle · empty', composer(), 'tinted'),
+    card('Idle · draft + files', composer({ draft: 'Add a hover popover with the cache breakdown', files: [{ name: 'design.png', size: 182000 }, { name: 'trace.log', size: 251000 }] }), 'tinted'),
+    card('Working · queue', composer({ busy: true, draft: 'Then update the README', queue: [{ md: 'Also run the linter', files: [] }, { md: 'Check the light theme', files: [{ name: 'shot.png', size: 9000 }] }] }), 'tinted'),
+    card('Editing a queued message', composer({ busy: true, queue: [{ md: 'Also run the linter', files: [] }], editQ: 0, editVal: 'Also run the linter and fix warnings' }), 'tinted'),
+    card('Offline · resume', tpl.ended(), 'tinted'),
+  ]),
+  section('menus', 'Menus & popovers', 'Session ⋮ menu (stop / delete) and the theme + accent picker.', [
+    card('Session menu', `<div class="sb-static">${tpl.sessionMenu().replace(' hidden', '')}</div>`),
+    card('Theme picker', `<div class="sb-static"><div class="theme-pop" id="sbThemeDemo">${tpl.themePicker().replace(/id="(themeList|accentList)"/g, 'data-demo="$1"')}</div></div>`, '', 'live in top bar'),
+  ]),
+  section('dialogs', 'Dialogs', 'New session (harness, model, effort, isolation with tooltip, instructions) and delete confirmation.', [
+    card('New session', `<div class="sb-static" data-sb-newform><dialog open>${tpl.newSessionForm(HARNESS)}</dialog></div>`, 'flush'),
+    card('Delete session', `<div class="sb-static"><dialog open>${tpl.deleteForm('Token rings in status bar')}</dialog></div>`, 'flush'),
+  ]),
+  section('empty', 'Empty states', 'New session before the first message, and no sessions at all.', [
+    card('New session', `<div class="thread-inner" style="min-height:240px">${tpl.fresh(S(), HARNESS.claude)}</div>`, 'tinted flush'),
+    card('No sessions', `<div class="thread-inner" style="min-height:240px">${tpl.noSessions()}</div>`, 'tinted flush'),
+  ]),
+];
+
+$('sbNav').innerHTML = sections.map(s => `<a href="#${s.id}">${s.title}</a>`).join('');
+$('sbMain').innerHTML = sections.map(s => s.html).join('');
+
+// hydrate shared behaviours
+$('themePop').innerHTML = tpl.themePicker();
+AC.initTheme({ btn: $('themeBtn'), pop: $('themePop') });
+document.querySelectorAll('[data-sb-status]').forEach((el, i) => {
+  const tmp = document.createElement('div'); tmp.innerHTML = AC.statusIndHtml('sbst' + i);
+  const ind = tmp.firstElementChild; el.replaceWith(ind);
+  AC.paintStatus(ind, el.dataset.sbStatus, el.dataset.detail || '');
+});
+// static theme-picker preview: swatches rendered with each theme's own tokens
+const demo = $('sbThemeDemo');
+demo.querySelector('[data-demo="themeList"]').innerHTML = ['light', 'dark', 'midnight'].map((t, i) => `<button type="button" class="theme-opt" aria-checked="${i === 1}"><span class="swatch" data-theme="${t}"><i></i><b></b></span><span>${t[0].toUpperCase() + t.slice(1)}</span>${icon('check')}</button>`).join('');
+demo.querySelector('[data-demo="accentList"]').innerHTML = ['blue', 'green', 'orange', 'pink'].map((a, i) => `<button type="button" class="acc" data-accent="${a}" aria-label="${a}" aria-checked="${i === 0}"></button>`).join('');
+document.querySelectorAll('[data-sb-menu]').forEach(h => AC.bindMenu(h.querySelector('[data-role="moreBtn"]'), h.querySelector('[data-role="menu"]')));
+document.querySelectorAll('.thread-inner').forEach(el => AC.bindThread(el));
+document.querySelectorAll('[data-sb-newform] form').forEach(f => { AC.bindNewSessionForm(f, HARNESS); f.addEventListener('submit', e => e.preventDefault()); });
+</script>
+</body>
+</html>

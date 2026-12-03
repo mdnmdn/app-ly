@@ -19,6 +19,18 @@
       });
   }
 
+  function openAgentChat() {
+    if (!window.__SHELL_AGENT__ || !window.__TAURI__?.core) {
+      return;
+    }
+
+    window.__TAURI__.core
+      .invoke("shell_agent_chat_open")
+      .catch((error) => {
+        console.error("agent chat open failed:", error);
+      });
+  }
+
   document.addEventListener(
     "keydown",
     (event) => {
@@ -35,6 +47,12 @@
       if (event.code === "KeyR") {
         event.preventDefault();
         window.location.reload();
+        return;
+      }
+
+      if (event.code === "KeyA") {
+        event.preventDefault();
+        openAgentChat();
       }
     },
     true,

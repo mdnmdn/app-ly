@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "child-window",
-  "description": "Capability for child windows opened via shell.openWindow — only enough to report an evalWindow/getWindowBody result back",
+  "description": "Capability for managed child windows (shell.openWindow, their popups, WebDriver POST /window/new) — only enough to report an evalWindow/getWindowBody/WebDriver result back",
   "windows": ["shell-window-*"],
   "remote": {
     "urls": ["http://*/*", "https://*/*"]

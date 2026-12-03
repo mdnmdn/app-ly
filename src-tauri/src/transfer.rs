@@ -261,6 +261,9 @@ pub fn file_bytes(file: &TransferredFile) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The per-run staging directory: a random name under the temp dir,
+/// created fresh (never reused if something already sits there) and, on
+/// Unix, readable by the current user only.
 fn clipboard_stage_dir() -> Result<PathBuf, String> {
     let mut stage = CLIPBOARD_STAGE
         .lock()
@@ -268,10 +271,25 @@ fn clipboard_stage_dir() -> Result<PathBuf, String> {
     if let Some(dir) = stage.as_ref() {
         return Ok(dir.clone());
     }
-    let dir = std::env::temp_dir().join(format!("app-ly-clipboard-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("clipboard stage: {e}"))?;
+    let dir = std::env::temp_dir().join(format!(
+        "app-ly-clipboard-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    create_private_dir(&dir).map_err(|e| format!("clipboard stage: {e}"))?;
     *stage = Some(dir.clone());
     Ok(dir)
+}
+
+/// `mkdir` that fails when the path exists (file, dir or symlink), mode
+/// 0700 on Unix.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
 }
 
 fn clear_clipboard_stage() {
@@ -281,6 +299,24 @@ fn clear_clipboard_stage() {
     let Some(dir) = stage.as_ref() else {
         return;
     };
+    empty_stage(dir);
+}
+
+/// Remove the staging directory and everything in it. Call on app exit
+/// (`RunEvent::Exit`); files put on the pasteboard by `writeClipboard`
+/// stop pasting once it is gone.
+pub fn cleanup_clipboard_staging() {
+    let Ok(mut stage) = CLIPBOARD_STAGE.lock() else {
+        return;
+    };
+    if let Some(dir) = stage.take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Delete the entries of a staging directory (a symlink entry is removed
+/// itself, never followed).
+fn empty_stage(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let _ = std::fs::remove_file(entry.path());
@@ -288,13 +324,28 @@ fn clear_clipboard_stage() {
     }
 }
 
-pub fn stage_clipboard_files(dir: &Path, files: &[TransferredFile]) -> Result<Vec<String>, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("clipboard stage: {e}"))?;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let _ = std::fs::remove_file(entry.path());
-        }
+/// `dir.join(name)`, refused unless the result is a direct child of `dir`
+/// (a single normal component: no `..`, root, or Windows `C:name` prefix).
+fn staged_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let mut components = Path::new(name).components();
+    let single = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    let path = dir.join(name);
+    if !single || !path.starts_with(dir) || path.parent() != Some(dir) {
+        return Err(format!("invalid file name \"{name}\""));
     }
+    Ok(path)
+}
+
+pub fn stage_clipboard_files(dir: &Path, files: &[TransferredFile]) -> Result<Vec<String>, String> {
+    // The stage must be a real directory, not a symlink planted in its place.
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("clipboard stage: {e}"))?;
+    if !meta.is_dir() {
+        return Err("clipboard stage is not a directory".into());
+    }
+    empty_stage(dir);
     let mut paths = Vec::new();
     let mut names = std::collections::HashSet::new();
     for file in files {
@@ -303,11 +354,25 @@ pub fn stage_clipboard_files(dir: &Path, files: &[TransferredFile]) -> Result<Ve
             return Err(format!("duplicate file name \"{}\"", file.name));
         }
         let bytes = file_bytes(file)?;
-        let path = dir.join(&file.name);
-        std::fs::write(&path, &bytes).map_err(|e| format!("write clipboard file: {e}"))?;
+        let path = staged_path(dir, &file.name)?;
+        write_new_private(&path, &bytes).map_err(|e| format!("write clipboard file: {e}"))?;
         paths.push(path.to_string_lossy().into_owned());
     }
     Ok(paths)
+}
+
+/// Create `path` exclusively (an existing file or symlink there is an
+/// error, never followed), mode 0600 on Unix.
+fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 fn write_clipboard(
@@ -361,13 +426,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir() -> PathBuf {
+        // A uuid, not just the clock: macOS time has µs resolution and
+        // tests run in parallel.
         let dir = std::env::temp_dir().join(format!(
-            "app-ly-transfer-{}-{}",
+            "app-ly-transfer-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -472,7 +540,7 @@ mod tests {
         let payload = assemble_clipboard(
             Some(dir.to_string_lossy().into_owned()),
             None,
-            &[dir.clone()],
+            std::slice::from_ref(&dir),
             true,
         );
         assert!(payload.text.is_none());
@@ -566,6 +634,79 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&paths[0]).unwrap(), "a,b");
         assert_eq!(Path::new(&paths[0]).file_name().unwrap(), "export.csv");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_dir_is_random_private_and_cleaned_up() {
+        let dir = clipboard_stage_dir().unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let suffix = name.strip_prefix("app-ly-clipboard-").unwrap();
+        assert_eq!(suffix.len(), 32, "a random uuid, not the pid: {name}");
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        cleanup_clipboard_staging();
+        assert!(!dir.exists());
+        assert!(CLIPBOARD_STAGE.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn private_dir_refuses_an_existing_path() {
+        let dir = temp_dir();
+        assert!(create_private_dir(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_refuses_symlinks() {
+        let dir = temp_dir();
+        let target = temp_dir();
+        // A symlinked stage directory is refused outright.
+        let link = dir.join("stage");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let file = TransferredFile {
+            name: "a.txt".into(),
+            mime: String::new(),
+            size: 0,
+            body: Some("x".into()),
+            encoding: None,
+        };
+        assert!(stage_clipboard_files(&link, std::slice::from_ref(&file)).is_err());
+        // A pre-planted symlink at the file path is never written through.
+        let outside = target.join("victim.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        let stage = dir.join("real");
+        std::fs::create_dir(&stage).unwrap();
+        assert!(write_new_private(&stage.join("a.txt"), b"x").is_ok());
+        std::os::unix::fs::symlink(&outside, stage.join("b.txt")).unwrap();
+        assert!(write_new_private(&stage.join("b.txt"), b"x").is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(stage.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn staged_paths_stay_direct_children() {
+        let dir = Path::new("/tmp/stage");
+        assert!(staged_path(dir, "ok.csv").is_ok());
+        assert!(staged_path(dir, "..").is_err());
+        assert!(staged_path(dir, "/etc/passwd").is_err());
+        assert!(staged_path(dir, "a/b").is_err());
+        assert!(staged_path(dir, "").is_err());
     }
 
     #[test]

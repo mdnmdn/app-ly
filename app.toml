@@ -1,5 +1,5 @@
 icon = "example/icon.png"
-name = "Shell Example"
+name = "Shell Example 1"
 contents = "example/contents"
 dataPath = "example/data"
 keychainPrefix = "app-ly-dev"
@@ -26,8 +26,30 @@ timeoutMs = 10000
 
 # WebDriver endpoint. Everything here is optional — uncomment to change a default.
 # See app.toml.example for what each key does.
-# [webdriver]
-# enabled = true
-# host = "127.0.0.1"
-# port = 4444
-# token = "s3cret"
+[webdriver]
+enabled = true
+
+# Hosted agent harnesses (`window.shell.agent`; example/contents/agent-test.html).
+# The named harness binary must exist on the machine.
+[agent]
+enabled = true
+
+[agent.security]
+allowElementInteraction = true # page/window/DOM tools
+allowFetch = false
+allowedCommands = []
+
+[[agent.harnesses]]
+name = "claude"
+# nativeConfig unset defaults to on for claude/codex (real ~/.claude / ~/.codex).
+
+[[agent.harnesses]]
+name = "codex"
+
+[[agent.harnesses]]
+name = "opencode"
+
+# External-agent MCP endpoint (`app-ly agent`, `--mcp-server`).
+[mcp]
+port = 3000
+token = "s3cret"

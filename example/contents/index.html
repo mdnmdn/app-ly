@@ -52,11 +52,28 @@
       .drop-zone.active {
         border-color: #3a8;
       }
+      .light-box { display: inline-flex; gap: 0.5rem; padding: 0.5rem; border-radius: 1rem; background: #222; margin-bottom: 0.5rem; }
+      .lamp { width: 1.75rem; height: 1.75rem; border-radius: 50%; background: #444; transition: background 0.2s, box-shadow 0.2s; }
+      .lamp.on[data-color="red"] { background: #e33; box-shadow: 0 0 12px #e33; }
+      .lamp.on[data-color="yellow"] { background: #fc2; box-shadow: 0 0 12px #fc2; }
+      .lamp.on[data-color="green"] { background: #2c5; box-shadow: 0 0 12px #2c5; }
     </style>
   </head>
   <body>
     <h1>app-ly shell</h1>
     <p>This page is loaded from the configured <code>contents</code> path.</p>
+
+    <section>
+      <label for="background-color">Background color</label>
+      <select id="background-color">
+        <option value="">System default</option>
+        <option value="#ffffff">White</option>
+        <option value="#f5f0e6">Cream</option>
+        <option value="#eaf3ff">Light blue</option>
+        <option value="#eaf7ed">Light green</option>
+        <option value="#252525">Dark</option>
+      </select>
+    </section>
 
     <section>
       <h2>Files</h2>
@@ -120,10 +137,30 @@
       <button id="window-eval">Eval in window</button>
     </section>
 
+    <section>
+      <h2>Agent tools</h2>
+      <div class="light-box" id="traffic-light" aria-label="Traffic light">
+        <span class="lamp" data-color="red"></span>
+        <span class="lamp" data-color="yellow"></span>
+        <span class="lamp on" data-color="green"></span>
+      </div>
+      <div>
+        <button id="tools-register">Register agent tools</button>
+        <button id="tools-unregister">Unregister agent tools</button>
+        <button id="agent-chat">Open agent chat</button>
+      </div>
+    </section>
+
     <pre id="output">Ready.</pre>
 
     <script>
       const output = document.getElementById("output");
+
+      document.getElementById("background-color").addEventListener("change", (event) => {
+        const color = event.target.value;
+        document.documentElement.style.backgroundColor = color;
+        document.documentElement.style.colorScheme = color ? (color === "#252525" ? "dark" : "light") : "";
+      });
 
       function show(value) {
         output.textContent =
@@ -529,6 +566,82 @@
         }
         const title = await shell.evalWindow(externalWindowId, "return document.title;");
         show(`External window title: ${title}`);
+      });
+      // ── Agent tools (traffic light) ──────────────────────────────────
+      // Registers JS tools the hosted agent (shell.agent / Agent Chat) can call.
+      // Handlers run here, in this page; ask the agent e.g. "turn the traffic light red".
+
+      const LIGHT_COLORS = ["red", "yellow", "green"];
+      let lightColor = "green";
+
+      function setLight(color) {
+        lightColor = color;
+        document.querySelectorAll("#traffic-light .lamp").forEach((lamp) => {
+          lamp.classList.toggle("on", lamp.dataset.color === color);
+        });
+      }
+
+      const LIGHT_TOOLS = [
+        {
+          name: "get_traffic_light",
+          description: "Read the color the traffic light in the app is currently showing.",
+          inputSchema: { type: "object", properties: {}, required: [] },
+          handler: async () => ({ color: lightColor }),
+        },
+        {
+          name: "set_traffic_light",
+          description: "Switch the traffic light in the app to red, yellow or green.",
+          inputSchema: {
+            type: "object",
+            properties: { color: { type: "string", enum: LIGHT_COLORS } },
+            required: ["color"],
+          },
+          handler: async ({ color } = {}) => {
+            if (!LIGHT_COLORS.includes(color)) throw new Error(`color must be one of ${LIGHT_COLORS.join(", ")}`);
+            const previous = lightColor;
+            setLight(color);
+            show(`Agent set the traffic light: ${previous} → ${color}`);
+            return { previous, color };
+          },
+        },
+        {
+          name: "cycle_traffic_light",
+          description: "Advance the traffic light one step (green → yellow → red → green).",
+          inputSchema: { type: "object", properties: {}, required: [] },
+          handler: async () => {
+            const next = { green: "yellow", yellow: "red", red: "green" }[lightColor];
+            setLight(next);
+            show(`Agent cycled the traffic light to ${next}`);
+            return { color: next };
+          },
+        },
+      ];
+
+      document.getElementById("tools-register").addEventListener("click", async () => {
+        try {
+          for (const tool of LIGHT_TOOLS) await shell.tools.register(tool);
+          const { tools } = await shell.tools.list();
+          show({ registered: tools.map((t) => t.name), hint: "Start a new agent session to see them" });
+        } catch (error) {
+          show(`Register failed: ${error}`);
+        }
+      });
+
+      document.getElementById("tools-unregister").addEventListener("click", async () => {
+        try {
+          for (const tool of LIGHT_TOOLS) await shell.tools.unregister(tool.name);
+          show("Traffic light tools unregistered");
+        } catch (error) {
+          show(`Unregister failed: ${error}`);
+        }
+      });
+
+      document.getElementById("agent-chat").addEventListener("click", async () => {
+        try {
+          await shell.agent.openChat();
+        } catch (error) {
+          show(`Agent chat unavailable: ${error}`);
+        }
       });
     </script>
   </body>
